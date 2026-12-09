@@ -1,0 +1,22 @@
+# Python & Virtual Environment
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Portable FFmpeg binaries (downloaded by setup.bat; >100MB exceeds GitHub file limit)
+bin/
+ffmpeg-temp.zip
+
+# Local runtime state, browser profile & user downloads
+.app_profile/
+downloads/
+settings.json
+history.json
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/

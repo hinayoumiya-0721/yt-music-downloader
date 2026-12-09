@@ -1,0 +1,1039 @@
+from __future__ import annotations
+
+import json
+import os
+import queue
+import re
+import shutil
+import subprocess
+import sys
+import threading
+import time
+import urllib.request
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yt_dlp
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TDRC, TIT2, TPE1
+
+BASE_DIR = Path(__file__).resolve().parent
+BIN_DIR = BASE_DIR / "bin"
+DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
+SETTINGS_FILE = BASE_DIR / "settings.json"
+HISTORY_FILE = BASE_DIR / "history.json"
+
+AUDIO_QUALITY_OPTIONS = [
+    {"value": "320", "label": "320 kbps", "desc": "極致音質"},
+    {"value": "256", "label": "256 kbps", "desc": "高音質"},
+    {"value": "192", "label": "192 kbps", "desc": "標準推薦"},
+    {"value": "128", "label": "128 kbps", "desc": "輕量檔案"},
+]
+
+VIDEO_HEIGHT_LABELS = {
+    2160: ("2160p", "4K UHD"),
+    1440: ("1440p", "2K QHD"),
+    1080: ("1080p", "Full HD"),
+    720: ("720p", "HD"),
+    480: ("480p", "標清"),
+    360: ("360p", "流暢"),
+    240: ("240p", "低畫質"),
+}
+
+CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+class _SilentLogger:
+    """Prevents yt-dlp from writing to stdout/stderr (critical under pythonw.exe)."""
+
+    def debug(self, msg: str) -> None:
+        pass
+
+    def info(self, msg: str) -> None:
+        pass
+
+    def warning(self, msg: str) -> None:
+        pass
+
+    def error(self, msg: str) -> None:
+        pass
+
+
+class DownloadCancelled(Exception):
+    """Raised when a user cancels an in-progress download."""
+
+
+def find_ffmpeg_exe() -> Path | None:
+    local_exe = BIN_DIR / "ffmpeg.exe"
+    if local_exe.is_file():
+        return local_exe
+    found = shutil.which("ffmpeg")
+    return Path(found) if found else None
+
+
+def find_ffmpeg_dir() -> str | None:
+    exe = find_ffmpeg_exe()
+    return str(exe.parent) if exe else None
+
+
+def find_node_path() -> str | None:
+    found = shutil.which("node")
+    if found:
+        return found
+    candidates = [
+        Path(r"C:\Program Files\nodejs\node.exe"),
+        Path(r"C:\Program Files (x86)\nodejs\node.exe"),
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def patch_windows_subprocess_no_window() -> None:
+    """Prevent console windows from flashing when yt-dlp runs ffmpeg/node under pythonw.exe."""
+    if sys.platform != "win32" or not CREATE_NO_WINDOW:
+        return
+    try:
+        from yt_dlp.utils import _utils as ydl_utils
+
+        orig_popen = ydl_utils.Popen
+
+        if getattr(orig_popen, "_patched_no_window", False):
+            return
+
+        class SilentPopen(orig_popen):
+            def __init__(self, *args, **kwargs):
+                kwargs["creationflags"] = kwargs.get("creationflags", 0) | CREATE_NO_WINDOW
+                super().__init__(*args, **kwargs)
+
+        SilentPopen._patched_no_window = True  # type: ignore[attr-defined]
+        ydl_utils.Popen = SilentPopen
+        yt_dlp.utils.Popen = SilentPopen
+    except Exception:
+        pass
+
+
+patch_windows_subprocess_no_window()
+
+
+def sanitize_filename(name: str, max_len: int = 120) -> str:
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name or "")
+    cleaned = re.sub(r"\s+", " ", cleaned).strip().strip(".")
+    if not cleaned:
+        cleaned = "youtube_media"
+    if len(cleaned) > max_len:
+        cleaned = cleaned[:max_len].rstrip(" .")
+    return cleaned or "youtube_media"
+
+
+def get_unique_path(directory: Path, stem: str, ext: str) -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    ext = ext.lstrip(".")
+    candidate = directory / f"{stem}.{ext}"
+    if not candidate.exists():
+        return candidate
+    idx = 1
+    while True:
+        candidate = directory / f"{stem} ({idx}).{ext}"
+        if not candidate.exists():
+            return candidate
+        idx += 1
+
+
+def format_duration(seconds: Any) -> str:
+    if seconds is None:
+        return "未知"
+    try:
+        total = int(round(float(seconds)))
+    except (TypeError, ValueError):
+        return "未知"
+    if total <= 0:
+        return "00:00"
+    h, rem = divmod(total, 3600)
+    m, s = divmod(rem, 60)
+    if h > 0:
+        return f"{h}:{m:02d}:{s:02d}"
+    return f"{m:02d}:{s:02d}"
+
+
+def format_bytes(num_bytes: Any) -> str:
+    if not num_bytes:
+        return ""
+    try:
+        val = float(num_bytes)
+    except (TypeError, ValueError):
+        return ""
+    if val <= 0:
+        return ""
+    units = ["B", "KB", "MB", "GB"]
+    idx = 0
+    while val >= 1024 and idx < len(units) - 1:
+        val /= 1024.0
+        idx += 1
+    return f"{val:.1f} {units[idx]}" if idx >= 2 else f"{val:.0f} {units[idx]}"
+
+
+def format_upload_date(upload_date: str | None) -> str:
+    if not upload_date or len(upload_date) != 8 or not upload_date.isdigit():
+        return ""
+    return f"{upload_date[:4]}/{upload_date[4:6]}/{upload_date[6:8]}"
+
+
+def friendly_error(err: Exception) -> str:
+    msg = str(err).strip()
+    lower = msg.lower()
+    if "private video" in lower:
+        return "此影片為私人影片，無法下載。"
+    if "video unavailable" in lower or "this video is not available" in lower:
+        return "此影片無法使用或已被移除。"
+    if "sign in to confirm your age" in lower or "age-restricted" in lower:
+        return "此影片有年齡限制，需要登入驗證。"
+    if "members-only" in lower or "join this channel" in lower:
+        return "此影片為頻道會員專屬內容。"
+    if "is not a valid url" in lower or "unsupported url" in lower:
+        return "網址格式不正確，請貼上有效的 YouTube 或 YouTube Music 連結。"
+    if "ffmpeg" in lower and ("not found" in lower or "not installed" in lower):
+        return "找不到 FFmpeg 轉檔工具，請確認 bin 資料夾內包含 ffmpeg.exe。"
+    if "timed out" in lower or "unable to download webpage" in lower or "connection" in lower:
+        return "網路連線逾時或無法連線到 YouTube，請檢查網路後重試。"
+    # Strip ANSI codes and noisy yt-dlp prefix
+    msg = re.sub(r"\x1b\[[0-9;]*m", "", msg)
+    msg = re.sub(r"^ERROR:\s*(\[youtube[^\]]*\]\s*[^:]+:\s*)?", "", msg)
+    return msg[:220] if msg else "發生未知錯誤，請重試。"
+
+
+def clean_artist_and_title(info: dict[str, Any]) -> tuple[str, str, str]:
+    raw_title = (info.get("title") or "").strip()
+    raw_channel = (info.get("channel") or info.get("uploader") or "").strip()
+    if raw_channel.endswith(" - Topic"):
+        raw_channel = raw_channel[: -len(" - Topic")].strip()
+
+    track = (info.get("track") or "").strip()
+    artist = (info.get("artist") or info.get("creator") or "").strip()
+    album = (info.get("album") or "").strip()
+
+    if track and artist:
+        return track, artist, album
+
+    if not artist and " - " in raw_title:
+        parts = raw_title.split(" - ", 1)
+        left, right = parts[0].strip(), parts[1].strip()
+        if 1 <= len(left) <= 50 and len(right) >= 1:
+            return track or right, left, album
+
+    return track or raw_title, artist or raw_channel, album
+
+
+def extract_video_qualities(info: dict[str, Any]) -> list[dict[str, Any]]:
+    formats = info.get("formats") or []
+    best_audio_size = 0
+    for fmt in formats:
+        if fmt.get("vcodec") == "none" and fmt.get("acodec") not in (None, "none"):
+            sz = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+            if sz > best_audio_size:
+                best_audio_size = sz
+
+    height_best_size: dict[int, int] = {}
+    available_heights: set[int] = set()
+    for fmt in formats:
+        vcodec = fmt.get("vcodec")
+        height = fmt.get("height")
+        if vcodec in (None, "none") or not isinstance(height, int) or height < 240:
+            continue
+        # Snap close heights to standard tier
+        tier = None
+        for std in (2160, 1440, 1080, 720, 480, 360, 240):
+            if abs(height - std) <= 40:
+                tier = std
+                break
+        if tier is None:
+            continue
+        available_heights.add(tier)
+        sz = fmt.get("filesize") or fmt.get("filesize_approx") or 0
+        # Prefer h264 size estimate for <=1080p when available
+        is_avc = str(fmt.get("vcodec") or "").startswith("avc1")
+        if tier not in height_best_size or (tier <= 1080 and is_avc and sz > 0) or (sz > height_best_size[tier] and not is_avc):
+            if sz > 0:
+                height_best_size[tier] = sz
+
+    options: list[dict[str, Any]] = [
+        {"value": "best", "label": "最高畫質", "desc": "自動選擇最佳解析度"}
+    ]
+
+    ordered_heights = sorted(available_heights, reverse=True)
+    if not ordered_heights:
+        ordered_heights = [1080, 720, 480, 360]
+
+    for h in ordered_heights:
+        label, desc = VIDEO_HEIGHT_LABELS.get(h, (f"{h}p", "MP4"))
+        est_size = ""
+        if h in height_best_size and height_best_size[h] > 0:
+            est_size = format_bytes(height_best_size[h] + best_audio_size)
+        options.append(
+            {
+                "value": str(h),
+                "label": label,
+                "desc": f"{desc} · 約 {est_size}" if est_size else desc,
+            }
+        )
+    return options
+
+
+def build_base_ydl_opts() -> dict[str, Any]:
+    opts: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "logger": _SilentLogger(),
+        "noplaylist": True,
+        "nocolor": True,
+        "socket_timeout": 30,
+        "retries": 5,
+        "fragment_retries": 5,
+    }
+    ffmpeg_dir = find_ffmpeg_dir()
+    if ffmpeg_dir:
+        opts["ffmpeg_location"] = ffmpeg_dir
+
+    js_runtimes: dict[str, dict[str, str]] = {"deno": {}}
+    node_path = find_node_path()
+    if node_path:
+        js_runtimes["node"] = {"path": node_path}
+    opts["js_runtimes"] = js_runtimes
+    return opts
+
+
+def validate_url(url: str) -> str:
+    cleaned = (url or "").strip()
+    if not cleaned:
+        raise ValueError("請先貼上 YouTube 影片或音樂連結。")
+    if not re.match(r"^https?://", cleaned, re.IGNORECASE):
+        if "youtube.com" in cleaned or "youtu.be" in cleaned:
+            cleaned = "https://" + cleaned
+        else:
+            raise ValueError("請輸入完整的 http:// 或 https:// 連結。")
+    return cleaned
+
+
+def inspect_url(url: str) -> dict[str, Any]:
+    cleaned_url = validate_url(url)
+    opts = build_base_ydl_opts()
+    opts["skip_download"] = True
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(cleaned_url, download=False)
+    except Exception as exc:
+        raise RuntimeError(friendly_error(exc)) from exc
+
+    if not info:
+        raise RuntimeError("無法讀取影片資訊，請確認網址是否正確。")
+
+    # If a playlist URL was pasted without a specific video, pick first entry or inform
+    if info.get("_type") == "playlist" and info.get("entries"):
+        entries = [e for e in info["entries"] if e]
+        if not entries:
+            raise RuntimeError("找不到可下載的影片。")
+        info = entries[0]
+
+    suggested_title, suggested_artist, suggested_album = clean_artist_and_title(info)
+    thumbnail = info.get("thumbnail") or ""
+    if not thumbnail and info.get("thumbnails"):
+        thumbnail = info["thumbnails"][-1].get("url", "")
+
+    return {
+        "id": info.get("id") or "",
+        "url": info.get("webpage_url") or cleaned_url,
+        "title": (info.get("title") or "未命名影片").strip(),
+        "channel": (info.get("channel") or info.get("uploader") or "").strip(),
+        "duration": info.get("duration") or 0,
+        "duration_text": format_duration(info.get("duration")),
+        "thumbnail": thumbnail,
+        "view_count": info.get("view_count"),
+        "upload_date": info.get("upload_date") or "",
+        "upload_date_text": format_upload_date(info.get("upload_date")),
+        "is_live": bool(info.get("is_live")),
+        "suggested_title": suggested_title,
+        "suggested_artist": suggested_artist,
+        "suggested_album": suggested_album,
+        "audio_qualities": AUDIO_QUALITY_OPTIONS,
+        "video_qualities": extract_video_qualities(info),
+        "has_playlist_param": "list=" in cleaned_url,
+    }
+
+
+def _convert_image_to_jpeg(src_path: Path, dst_path: Path) -> bool:
+    ffmpeg_exe = find_ffmpeg_exe()
+    if not ffmpeg_exe:
+        return False
+    cmd = [
+        str(ffmpeg_exe),
+        "-y",
+        "-loglevel",
+        "error",
+        "-i",
+        str(src_path),
+        "-vf",
+        "scale='min(1000,iw)':'min(1000,ih)':force_original_aspect_ratio=decrease",
+        "-q:v",
+        "2",
+        str(dst_path),
+    ]
+    res = subprocess.run(
+        cmd,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        creationflags=CREATE_NO_WINDOW,
+        timeout=30,
+    )
+    return res.returncode == 0 and dst_path.is_file() and dst_path.stat().st_size > 0
+
+
+def _find_or_fetch_cover_jpg(temp_dir: Path, thumbnail_url: str) -> bytes | None:
+    thumb_candidates = [
+        p
+        for p in temp_dir.iterdir()
+        if p.is_file() and p.suffix.lower() in {".jpg", ".jpeg", ".webp", ".png"}
+    ]
+    src_img: Path | None = thumb_candidates[0] if thumb_candidates else None
+
+    if src_img is None and thumbnail_url:
+        try:
+            dl_path = temp_dir / "cover_raw.img"
+            req = urllib.request.Request(
+                thumbnail_url,
+                headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"},
+            )
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                dl_path.write_bytes(resp.read())
+            src_img = dl_path
+        except Exception:
+            src_img = None
+
+    if src_img is None:
+        return None
+
+    jpg_out = temp_dir / "cover_clean.jpg"
+    if _convert_image_to_jpeg(src_img, jpg_out):
+        return jpg_out.read_bytes()
+    if src_img.suffix.lower() in {".jpg", ".jpeg"}:
+        return src_img.read_bytes()
+    return None
+
+
+def apply_mp3_tags(
+    mp3_path: Path,
+    temp_dir: Path,
+    embed_metadata: bool,
+    embed_thumbnail: bool,
+    meta_title: str,
+    meta_artist: str,
+    meta_album: str,
+    upload_date: str,
+    thumbnail_url: str,
+) -> None:
+    if not embed_metadata and not embed_thumbnail:
+        return
+
+    try:
+        tags = ID3(str(mp3_path))
+    except ID3NoHeaderError:
+        tags = ID3()
+
+    if embed_metadata:
+        for frame in ("TIT2", "TPE1", "TALB", "TDRC", "TYER"):
+            tags.delall(frame)
+        if meta_title:
+            tags.add(TIT2(encoding=3, text=[meta_title]))
+        if meta_artist:
+            tags.add(TPE1(encoding=3, text=[meta_artist]))
+        if meta_album:
+            tags.add(TALB(encoding=3, text=[meta_album]))
+        if upload_date and len(upload_date) >= 4 and upload_date[:4].isdigit():
+            tags.add(TDRC(encoding=3, text=[upload_date[:4]]))
+
+    if embed_thumbnail:
+        jpg_bytes = _find_or_fetch_cover_jpg(temp_dir, thumbnail_url)
+        if jpg_bytes:
+            tags.delall("APIC")
+            tags.add(
+                APIC(
+                    encoding=3,
+                    mime="image/jpeg",
+                    type=3,  # Front cover
+                    desc="Cover",
+                    data=jpg_bytes,
+                )
+            )
+
+    # ID3v2.3 ensures Windows Explorer, Windows Media Player, phones & car stereos display cover + tags
+    tags.save(str(mp3_path), v2_version=3)
+
+
+class SettingsStore:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.data = self._load()
+
+    def _defaults(self) -> dict[str, Any]:
+        DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        return {
+            "download_dir": str(DEFAULT_DOWNLOAD_DIR),
+            "last_format": "mp3",
+            "last_mp3_quality": "320",
+            "last_mp4_quality": "1080",
+            "embed_thumbnail": True,
+            "embed_metadata": True,
+        }
+
+    def _load(self) -> dict[str, Any]:
+        defaults = self._defaults()
+        if SETTINGS_FILE.is_file():
+            try:
+                loaded = json.loads(SETTINGS_FILE.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    defaults.update(loaded)
+            except Exception:
+                pass
+        # Ensure download dir exists or fall back safely
+        dl_dir = Path(defaults["download_dir"])
+        try:
+            dl_dir.mkdir(parents=True, exist_ok=True)
+        except Exception:
+            DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            defaults["download_dir"] = str(DEFAULT_DOWNLOAD_DIR)
+        return defaults
+
+    def get(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.data)
+
+    def update(self, patch: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            allowed = {
+                "download_dir",
+                "last_format",
+                "last_mp3_quality",
+                "last_mp4_quality",
+                "embed_thumbnail",
+                "embed_metadata",
+            }
+            for k, v in patch.items():
+                if k in allowed:
+                    if k == "download_dir":
+                        p = Path(str(v)).expanduser()
+                        p.mkdir(parents=True, exist_ok=True)
+                        self.data[k] = str(p)
+                    else:
+                        self.data[k] = v
+            SETTINGS_FILE.write_text(
+                json.dumps(self.data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            return dict(self.data)
+
+
+class DownloadManager:
+    def __init__(self, settings: SettingsStore) -> None:
+        self.settings = settings
+        self._lock = threading.Lock()
+        self._tasks: dict[str, dict[str, Any]] = {}
+        self._order: list[str] = []
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._subscribers: list[queue.Queue[str]] = []
+        self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ytdl")
+        self._load_history()
+
+    def _load_history(self) -> None:
+        if not HISTORY_FILE.is_file():
+            return
+        try:
+            items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
+            if not isinstance(items, list):
+                return
+            for item in items[:100]:
+                tid = item.get("id")
+                if not tid:
+                    continue
+                fp = item.get("file_path") or ""
+                item["file_exists"] = bool(fp and Path(fp).is_file())
+                self._tasks[tid] = item
+                self._order.append(tid)
+        except Exception:
+            pass
+
+    def _save_history(self) -> None:
+        with self._lock:
+            completed = [
+                self._tasks[tid]
+                for tid in self._order
+                if self._tasks[tid].get("status") == "completed"
+            ][:100]
+        try:
+            HISTORY_FILE.write_text(
+                json.dumps(completed, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    def subscribe(self) -> queue.Queue[str]:
+        q: queue.Queue[str] = queue.Queue(maxsize=100)
+        with self._lock:
+            self._subscribers.append(q)
+        return q
+
+    def unsubscribe(self, q: queue.Queue[str]) -> None:
+        with self._lock:
+            if q in self._subscribers:
+                self._subscribers.remove(q)
+
+    def _broadcast(self, event_type: str, payload: Any) -> None:
+        msg = f"event: {event_type}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+        with self._lock:
+            subs = list(self._subscribers)
+        for q in subs:
+            try:
+                q.put_nowait(msg)
+            except queue.Full:
+                try:
+                    q.get_nowait()
+                    q.put_nowait(msg)
+                except Exception:
+                    pass
+
+    def list_tasks(self) -> list[dict[str, Any]]:
+        with self._lock:
+            result = []
+            for tid in self._order:
+                t = dict(self._tasks[tid])
+                if t.get("status") == "completed":
+                    fp = t.get("file_path") or ""
+                    t["file_exists"] = bool(fp and Path(fp).is_file())
+                result.append(t)
+            return result
+
+    def has_active_downloads(self) -> bool:
+        with self._lock:
+            return any(
+                t.get("status") in {"queued", "downloading", "converting", "tagging"}
+                for t in self._tasks.values()
+            )
+
+    def get_task(self, task_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            t = self._tasks.get(task_id)
+            return dict(t) if t else None
+
+    def start_download(self, payload: dict[str, Any]) -> dict[str, Any]:
+        url = validate_url(payload.get("url", ""))
+        fmt = str(payload.get("format", "mp3")).lower()
+        if fmt not in {"mp3", "mp4"}:
+            raise ValueError("僅支援 MP3 或 MP4 格式。")
+
+        quality = str(payload.get("quality") or ("320" if fmt == "mp3" else "1080"))
+        if fmt == "mp3" and quality not in {"320", "256", "192", "128"}:
+            quality = "320"
+
+        cfg = self.settings.get()
+        output_dir = Path(payload.get("output_dir") or cfg["download_dir"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+
+        # Persist user's last format/quality choices
+        patch: dict[str, Any] = {
+            "last_format": fmt,
+            "embed_thumbnail": bool(payload.get("embed_thumbnail", True)),
+            "embed_metadata": bool(payload.get("embed_metadata", True)),
+        }
+        if fmt == "mp3":
+            patch["last_mp3_quality"] = quality
+        else:
+            patch["last_mp4_quality"] = quality
+        self.settings.update(patch)
+
+        task_id = uuid.uuid4().hex[:10]
+        title = (payload.get("title") or "讀取中...").strip()
+        meta_title = (payload.get("meta_title") or title).strip()
+        meta_artist = (payload.get("meta_artist") or payload.get("channel") or "").strip()
+        meta_album = (payload.get("meta_album") or "").strip()
+
+        quality_badge = f"{quality} kbps" if fmt == "mp3" else ("最高畫質" if quality == "best" else f"{quality}p")
+
+        task: dict[str, Any] = {
+            "id": task_id,
+            "url": url,
+            "title": title,
+            "channel": (payload.get("channel") or "").strip(),
+            "thumbnail": (payload.get("thumbnail") or "").strip(),
+            "duration_text": (payload.get("duration_text") or "").strip(),
+            "upload_date": (payload.get("upload_date") or "").strip(),
+            "format": fmt,
+            "quality": quality,
+            "quality_badge": quality_badge,
+            "embed_thumbnail": bool(payload.get("embed_thumbnail", True)),
+            "embed_metadata": bool(payload.get("embed_metadata", True)),
+            "meta_title": meta_title,
+            "meta_artist": meta_artist,
+            "meta_album": meta_album,
+            "output_dir": str(output_dir),
+            "status": "queued",
+            "status_text": "排隊等待下載...",
+            "progress": 0.0,
+            "speed_text": "",
+            "eta_text": "",
+            "size_text": "",
+            "file_path": "",
+            "file_name": "",
+            "file_size_text": "",
+            "file_exists": False,
+            "error": "",
+            "created_at": datetime.now().strftime("%Y/%m/%d %H:%M"),
+        }
+
+        cancel_event = threading.Event()
+        with self._lock:
+            self._tasks[task_id] = task
+            self._order.insert(0, task_id)
+            self._cancel_events[task_id] = cancel_event
+
+        self._broadcast("task_update", dict(task))
+        self._executor.submit(self._run_task, task_id, cancel_event)
+        return dict(task)
+
+    def cancel_task(self, task_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get(task_id)
+            task = self._tasks.get(task_id)
+            if not task:
+                return False
+            if ev:
+                ev.set()
+            if task["status"] == "queued":
+                task["status"] = "cancelled"
+                task["status_text"] = "已取消"
+                self._broadcast("task_update", dict(task))
+                return True
+            if task["status"] in {"downloading", "converting", "tagging"}:
+                task["status_text"] = "正在取消..."
+                self._broadcast("task_update", dict(task))
+                return True
+        return False
+
+    def remove_task(self, task_id: str) -> bool:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return False
+            if task["status"] in {"queued", "downloading", "converting", "tagging"}:
+                ev = self._cancel_events.get(task_id)
+                if ev:
+                    ev.set()
+            self._tasks.pop(task_id, None)
+            self._cancel_events.pop(task_id, None)
+            if task_id in self._order:
+                self._order.remove(task_id)
+        self._save_history()
+        self._broadcast("task_removed", {"id": task_id})
+        return True
+
+    def clear_finished(self) -> None:
+        with self._lock:
+            removable = [
+                tid
+                for tid in self._order
+                if self._tasks[tid]["status"] in {"completed", "cancelled", "error"}
+            ]
+            for tid in removable:
+                self._tasks.pop(tid, None)
+                self._cancel_events.pop(tid, None)
+                self._order.remove(tid)
+        self._save_history()
+        self._broadcast("tasks_sync", self.list_tasks())
+
+    def _update_task(self, task_id: str, **fields: Any) -> None:
+        with self._lock:
+            task = self._tasks.get(task_id)
+            if not task:
+                return
+            task.update(fields)
+            snapshot = dict(task)
+        self._broadcast("task_update", snapshot)
+
+    def _run_task(self, task_id: str, cancel_event: threading.Event) -> None:
+        task = self.get_task(task_id)
+        if not task or cancel_event.is_set():
+            self._update_task(task_id, status="cancelled", status_text="已取消")
+            return
+
+        if not find_ffmpeg_exe():
+            self._update_task(
+                task_id,
+                status="error",
+                status_text="下載失敗",
+                error="找不到 FFmpeg (bin/ffmpeg.exe)，無法進行 MP3/MP4 轉檔合併。",
+            )
+            return
+
+        output_dir = Path(task["output_dir"])
+        output_dir.mkdir(parents=True, exist_ok=True)
+        temp_dir = output_dir / f".ytdl_tmp_{task_id}"
+        temp_dir.mkdir(parents=True, exist_ok=True)
+
+        fmt = task["format"]
+        quality = task["quality"]
+        last_emit = [0.0]
+        stream_phase = [0]
+
+        def progress_hook(d: dict[str, Any]) -> None:
+            if cancel_event.is_set():
+                raise DownloadCancelled("User cancelled")
+
+            st = d.get("status")
+            if st == "downloading":
+                now = time.monotonic()
+                if now - last_emit[0] < 0.12:
+                    return
+                last_emit[0] = now
+
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                downloaded = d.get("downloaded_bytes") or 0
+                pct = (downloaded / total * 100.0) if total > 0 else 0.0
+                pct = max(0.0, min(99.9, pct))
+
+                speed = d.get("speed")
+                speed_text = f"{format_bytes(speed)}/s" if speed else ""
+                eta = d.get("eta")
+                eta_text = format_duration(eta) if eta is not None else ""
+                size_text = (
+                    f"{format_bytes(downloaded)} / {format_bytes(total)}"
+                    if total > 0
+                    else format_bytes(downloaded)
+                )
+
+                if fmt == "mp4":
+                    info_dict = d.get("info_dict") or {}
+                    acodec = info_dict.get("acodec")
+                    vcodec = info_dict.get("vcodec")
+                    if vcodec not in (None, "none") and acodec in (None, "none"):
+                        stage_label = "正在下載視訊軌..."
+                    elif acodec not in (None, "none") and vcodec in (None, "none"):
+                        stage_label = "正在下載音訊軌..."
+                    else:
+                        stage_label = "正在下載影片..."
+                else:
+                    stage_label = "正在下載音訊..."
+
+                self._update_task(
+                    task_id,
+                    status="downloading",
+                    status_text=stage_label,
+                    progress=round(pct, 1),
+                    speed_text=speed_text,
+                    eta_text=eta_text,
+                    size_text=size_text,
+                )
+            elif st == "finished":
+                stream_phase[0] += 1
+                if fmt == "mp3":
+                    self._update_task(
+                        task_id,
+                        status="converting",
+                        status_text=f"正在轉換為 {quality} kbps MP3...",
+                        progress=100.0,
+                        speed_text="",
+                        eta_text="",
+                    )
+                else:
+                    label = "正在合併高畫質 MP4..." if stream_phase[0] >= 2 else "正在準備音訊軌與合併..."
+                    self._update_task(
+                        task_id,
+                        status="converting",
+                        status_text=label,
+                        progress=100.0,
+                        speed_text="",
+                        eta_text="",
+                    )
+
+        def postprocessor_hook(d: dict[str, Any]) -> None:
+            if cancel_event.is_set():
+                raise DownloadCancelled("User cancelled")
+            if d.get("status") == "started":
+                pp = d.get("postprocessor") or ""
+                if "ExtractAudio" in pp:
+                    self._update_task(
+                        task_id,
+                        status="converting",
+                        status_text=f"正在轉換為 {quality} kbps MP3...",
+                        progress=100.0,
+                    )
+                elif "Merger" in pp:
+                    self._update_task(
+                        task_id,
+                        status="converting",
+                        status_text="正在封裝合併為 MP4...",
+                        progress=100.0,
+                    )
+
+        try:
+            self._update_task(
+                task_id,
+                status="downloading",
+                status_text="正在連線 YouTube...",
+                progress=0.0,
+            )
+
+            ydl_opts = build_base_ydl_opts()
+            ydl_opts.update(
+                {
+                    "outtmpl": str(temp_dir / "media.%(ext)s"),
+                    "progress_hooks": [progress_hook],
+                    "postprocessor_hooks": [postprocessor_hook],
+                    "overwrites": True,
+                }
+            )
+
+            if fmt == "mp3":
+                ydl_opts["format"] = "bestaudio/best"
+                ydl_opts["writethumbnail"] = bool(task["embed_thumbnail"])
+                ydl_opts["postprocessors"] = [
+                    {
+                        "key": "FFmpegExtractAudio",
+                        "preferredcodec": "mp3",
+                        "preferredquality": quality,
+                    }
+                ]
+            else:
+                if quality == "best":
+                    ydl_opts["format"] = (
+                        "bestvideo[ext=mp4]+bestaudio[ext=m4a]/"
+                        "bestvideo+bestaudio/best"
+                    )
+                else:
+                    h = int(quality)
+                    if h <= 1080:
+                        # Prefer H.264 (avc1) + AAC (m4a) for universal Windows/mobile playback
+                        ydl_opts["format"] = (
+                            f"bestvideo[height<={h}][vcodec^=avc1]+bestaudio[ext=m4a]/"
+                            f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+                            f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                        )
+                    else:
+                        ydl_opts["format"] = (
+                            f"bestvideo[height<={h}][ext=mp4]+bestaudio[ext=m4a]/"
+                            f"bestvideo[height<={h}]+bestaudio/best[height<={h}]/best"
+                        )
+                ydl_opts["merge_output_format"] = "mp4"
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(task["url"], download=True)
+
+            if cancel_event.is_set():
+                raise DownloadCancelled("User cancelled")
+
+            # Refresh title/metadata if user downloaded directly without pre-inspecting
+            if info:
+                actual_title = (info.get("title") or task["title"]).strip()
+                suggested_title, suggested_artist, suggested_album = clean_artist_and_title(info)
+                if task["title"] in {"", "讀取中..."}:
+                    task["title"] = actual_title
+                    self._update_task(
+                        task_id,
+                        title=actual_title,
+                        channel=(info.get("channel") or info.get("uploader") or "").strip(),
+                        thumbnail=info.get("thumbnail") or task["thumbnail"],
+                        duration_text=format_duration(info.get("duration")),
+                    )
+                if not task["meta_title"] or task["meta_title"] == "讀取中...":
+                    task["meta_title"] = suggested_title
+                if not task["meta_artist"]:
+                    task["meta_artist"] = suggested_artist
+                if not task["meta_album"]:
+                    task["meta_album"] = suggested_album
+                if not task["upload_date"]:
+                    task["upload_date"] = info.get("upload_date") or ""
+                if not task["thumbnail"]:
+                    task["thumbnail"] = info.get("thumbnail") or ""
+
+            # Locate output media file inside temp_dir
+            produced = temp_dir / f"media.{fmt}"
+            if not produced.is_file():
+                matches = [p for p in temp_dir.glob(f"*.{fmt}") if p.is_file()]
+                if not matches:
+                    matches = [
+                        p
+                        for p in temp_dir.iterdir()
+                        if p.is_file() and p.suffix.lower() not in {".jpg", ".jpeg", ".webp", ".png", ".part"}
+                    ]
+                if not matches:
+                    raise RuntimeError("轉檔完成但找不到輸出檔案。")
+                produced = matches[0]
+
+            if fmt == "mp3" and (task["embed_metadata"] or task["embed_thumbnail"]):
+                self._update_task(
+                    task_id,
+                    status="tagging",
+                    status_text="正在嵌入封面縮圖與 ID3 歌曲標籤...",
+                    progress=100.0,
+                )
+                apply_mp3_tags(
+                    mp3_path=produced,
+                    temp_dir=temp_dir,
+                    embed_metadata=bool(task["embed_metadata"]),
+                    embed_thumbnail=bool(task["embed_thumbnail"]),
+                    meta_title=task["meta_title"] or task["title"],
+                    meta_artist=task["meta_artist"],
+                    meta_album=task["meta_album"],
+                    upload_date=task["upload_date"],
+                    thumbnail_url=task["thumbnail"],
+                )
+
+            if cancel_event.is_set():
+                raise DownloadCancelled("User cancelled")
+
+            # Choose clean user-facing filename
+            desired_stem = task["meta_title"] if (fmt == "mp3" and task["meta_title"]) else task["title"]
+            final_ext = produced.suffix.lstrip(".") or fmt
+            final_path = get_unique_path(output_dir, sanitize_filename(desired_stem), final_ext)
+            shutil.move(str(produced), str(final_path))
+
+            file_size = final_path.stat().st_size
+            self._update_task(
+                task_id,
+                status="completed",
+                status_text="下載完成",
+                progress=100.0,
+                speed_text="",
+                eta_text="",
+                size_text=format_bytes(file_size),
+                file_path=str(final_path),
+                file_name=final_path.name,
+                file_size_text=format_bytes(file_size),
+                file_exists=True,
+                error="",
+            )
+            self._save_history()
+
+        except DownloadCancelled:
+            self._update_task(
+                task_id,
+                status="cancelled",
+                status_text="已取消",
+                speed_text="",
+                eta_text="",
+            )
+        except Exception as exc:
+            self._update_task(
+                task_id,
+                status="error",
+                status_text="下載失敗",
+                speed_text="",
+                eta_text="",
+                error=friendly_error(exc),
+            )
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+            with self._lock:
+                self._cancel_events.pop(task_id, None)
