@@ -704,6 +704,8 @@ class DownloadManager:
         return dict(task)
 
     def cancel_task(self, task_id: str) -> bool:
+        # _broadcast() takes self._lock itself, so it must run after the lock is released.
+        snapshot: dict[str, Any] | None = None
         with self._lock:
             ev = self._cancel_events.get(task_id)
             task = self._tasks.get(task_id)
@@ -714,13 +716,14 @@ class DownloadManager:
             if task["status"] == "queued":
                 task["status"] = "cancelled"
                 task["status_text"] = "已取消"
-                self._broadcast("task_update", dict(task))
-                return True
-            if task["status"] in {"downloading", "converting", "tagging"}:
+                snapshot = dict(task)
+            elif task["status"] in {"downloading", "converting", "tagging"}:
                 task["status_text"] = "正在取消..."
-                self._broadcast("task_update", dict(task))
-                return True
-        return False
+                snapshot = dict(task)
+        if snapshot is None:
+            return False
+        self._broadcast("task_update", snapshot)
+        return True
 
     def remove_task(self, task_id: str) -> bool:
         with self._lock:
