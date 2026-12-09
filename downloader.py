@@ -4,6 +4,7 @@ import json
 import os
 import queue
 import re
+import secrets
 import shutil
 import subprocess
 import sys
@@ -474,6 +475,9 @@ def apply_mp3_tags(
 
 
 class SettingsStore:
+    # Stored in settings.json but never sent to the browser.
+    PRIVATE_KEYS = {"phone_token"}
+
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self.data = self._load()
@@ -487,6 +491,7 @@ class SettingsStore:
             "last_mp4_quality": "1080",
             "embed_thumbnail": True,
             "embed_metadata": True,
+            "phone_enabled": False,
         }
 
     def _load(self) -> dict[str, Any]:
@@ -509,7 +514,28 @@ class SettingsStore:
 
     def get(self) -> dict[str, Any]:
         with self._lock:
-            return dict(self.data)
+            return {k: v for k, v in self.data.items() if k not in self.PRIVATE_KEYS}
+
+    def _write(self) -> None:
+        SETTINGS_FILE.write_text(
+            json.dumps(self.data, ensure_ascii=False, indent=2),
+            encoding="utf-8",
+        )
+
+    def get_phone_token(self, reset: bool = False) -> str:
+        """Secret that a phone must present to use the app over Wi-Fi."""
+        with self._lock:
+            token = self.data.get("phone_token")
+            if reset or not isinstance(token, str) or len(token) < 20:
+                token = secrets.token_urlsafe(24)
+                self.data["phone_token"] = token
+                self._write()
+            return token
+
+    def set_phone_enabled(self, enabled: bool) -> None:
+        with self._lock:
+            self.data["phone_enabled"] = bool(enabled)
+            self._write()
 
     def update(self, patch: dict[str, Any]) -> dict[str, Any]:
         with self._lock:
@@ -529,11 +555,8 @@ class SettingsStore:
                         self.data[k] = str(p)
                     else:
                         self.data[k] = v
-            SETTINGS_FILE.write_text(
-                json.dumps(self.data, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
-            return dict(self.data)
+            self._write()
+            return {k: v for k, v in self.data.items() if k not in self.PRIVATE_KEYS}
 
 
 class DownloadManager:
