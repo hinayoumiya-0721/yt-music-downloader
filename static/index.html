@@ -25,7 +25,7 @@
       </div>
 
       <div class="topbar-actions">
-        <div class="folder-bar" title="目前下載儲存位置">
+        <div class="folder-bar desktop-only" title="目前下載儲存位置">
           <svg class="icon-sm muted" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/>
           </svg>
@@ -33,7 +33,13 @@
           <button id="btn-choose-folder" class="btn-chip" type="button">變更</button>
           <button id="btn-open-folder" class="btn-chip" type="button">開啟</button>
         </div>
-        <button id="btn-update-engine" class="btn-icon" type="button" title="檢查更新 yt-dlp 下載引擎">
+        <button id="btn-phone" class="btn-icon desktop-only" type="button" title="用手機下載" aria-label="用手機下載">
+          <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <rect x="6" y="2" width="12" height="20" rx="2.5"/>
+            <line x1="11" y1="18" x2="13" y2="18"/>
+          </svg>
+        </button>
+        <button id="btn-update-engine" class="btn-icon desktop-only" type="button" title="檢查更新 yt-dlp 下載引擎">
           <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
             <path d="M21 12a9 9 0 1 1-2.64-6.36"/>
             <polyline points="21 3 21 9 15 9"/>
@@ -209,6 +215,48 @@
         <div id="task-list" class="task-list"></div>
       </section>
     </main>
+  </div>
+
+  <!-- Phone Pairing Dialog (desktop only) -->
+  <div id="phone-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="phone-modal-title">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-card">
+      <div class="modal-header">
+        <h3 id="phone-modal-title">用手機下載</h3>
+        <button class="btn-icon" type="button" data-close aria-label="關閉">
+          <svg class="icon-xs" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round">
+            <line x1="18" y1="6" x2="6" y2="18"/>
+            <line x1="6" y1="6" x2="18" y2="18"/>
+          </svg>
+        </button>
+      </div>
+
+      <label class="toggle-item">
+        <input id="opt-phone-enabled" type="checkbox" />
+        <span class="toggle-track"></span>
+        <span class="toggle-text">允許同一個 Wi-Fi 的手機連線</span>
+      </label>
+
+      <div id="phone-error" class="inline-alert hidden" role="alert"></div>
+
+      <div id="phone-body" class="phone-body hidden">
+        <div id="phone-qr" class="phone-qr" aria-label="配對用 QR code"></div>
+        <ol class="phone-steps">
+          <li>用手機相機掃描這個 QR code</li>
+          <li>在手機上貼上 YouTube 網址並下載</li>
+          <li>完成後按「存到手機」就會存進手機</li>
+        </ol>
+        <div class="phone-address">
+          <span class="muted">位址</span>
+          <code id="phone-address"></code>
+        </div>
+        <button id="btn-phone-reset" class="btn-text" type="button">重設配對（已配對的手機需重新掃描）</button>
+      </div>
+
+      <p class="mini-note">
+        手機和電腦要連同一個 Wi-Fi，電腦上的下載器要保持開著。第一次開啟時 Windows 可能會詢問防火牆，請允許「私人網路」。
+      </p>
+    </div>
   </div>
 
   <!-- Toast Container -->
