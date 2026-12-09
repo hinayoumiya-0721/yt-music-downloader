@@ -116,6 +116,34 @@ def make_handler(ctx: AppContext):
             if os.environ.get("YTDL_DEBUG"):
                 super().log_message(format, *args)
 
+        def _allowed_hosts(self) -> set[str]:
+            port = self.server.server_address[1]
+            return {f"127.0.0.1:{port}", f"localhost:{port}"}
+
+        def _check_request(self, state_changing: bool) -> bool:
+            """Only accept requests from this app's own page.
+
+            The server listens on 127.0.0.1, but any website open in the user's
+            browser can still send requests to it. Checking Host blocks DNS
+            rebinding; for state-changing requests, checking Origin and requiring
+            a JSON Content-Type (which forces a CORS preflight that we never
+            answer) blocks cross-site requests.
+            """
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host not in self._allowed_hosts():
+                self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                return False
+            if state_changing:
+                origin = (self.headers.get("Origin") or "").strip().lower()
+                if origin and origin not in {f"http://{h}" for h in self._allowed_hosts()}:
+                    self._send_json({"error": "Forbidden"}, status=HTTPStatus.FORBIDDEN)
+                    return False
+                ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+                if ctype != "application/json":
+                    self._send_json({"error": "Unsupported Media Type"}, status=HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+                    return False
+            return True
+
         def _send_json(self, data: Any, status: int = HTTPStatus.OK) -> None:
             body = json.dumps(data, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
@@ -132,7 +160,10 @@ def make_handler(ctx: AppContext):
             raw = self.rfile.read(min(length, 2_000_000))
             if not raw:
                 return {}
-            return json.loads(raw.decode("utf-8"))
+            data = json.loads(raw.decode("utf-8"))
+            if not isinstance(data, dict):
+                raise ValueError("JSON body must be an object")
+            return data
 
         def _serve_file(self, file_path: Path) -> None:
             try:
@@ -193,6 +224,8 @@ def make_handler(ctx: AppContext):
                 ctx.unregister_sse_client()
 
         def do_GET(self) -> None:
+            if not self._check_request(state_changing=False):
+                return
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
 
@@ -225,6 +258,8 @@ def make_handler(ctx: AppContext):
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_POST(self) -> None:
+            if not self._check_request(state_changing=True):
+                return
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
 
@@ -354,6 +389,8 @@ def make_handler(ctx: AppContext):
             self._send_json({"error": "Not found"}, status=HTTPStatus.NOT_FOUND)
 
         def do_DELETE(self) -> None:
+            if not self._check_request(state_changing=True):
+                return
             parsed = urlparse(self.path)
             path = unquote(parsed.path)
             if path.startswith("/api/tasks/"):
