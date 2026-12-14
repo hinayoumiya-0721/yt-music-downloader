@@ -7,10 +7,16 @@
       last_mp4_quality: "1080",
       embed_thumbnail: true,
       embed_metadata: true,
+      playlist_subfolder: true,
     },
     video: null,
+    playlist: null,
     selectedFormat: "mp3",
     selectedQuality: "320",
+    playlistFormat: "mp3",
+    playlistQuality: "320",
+    selectedPlaylistKeys: new Set(),
+    playlistFilter: "",
     tasks: [],
     inspecting: false,
     remote: false, // true when this page is open on a phone over Wi-Fi
@@ -55,6 +61,7 @@
     previewDateSep: document.getElementById("preview-date-sep"),
     previewDate: document.getElementById("preview-date"),
     playlistNote: document.getElementById("playlist-note"),
+    btnLoadPlaylist: document.getElementById("btn-load-playlist"),
     liveNote: document.getElementById("live-note"),
 
     tabMp3: document.getElementById("tab-mp3"),
@@ -71,7 +78,36 @@
     btnDownload: document.getElementById("btn-download"),
     btnDownloadText: document.getElementById("btn-download-text"),
 
+    playlistCard: document.getElementById("playlist-card"),
+    plThumb: document.getElementById("pl-thumb"),
+    plCountPill: document.getElementById("pl-count-pill"),
+    plTitle: document.getElementById("pl-title"),
+    plChannel: document.getElementById("pl-channel"),
+    plDurSep: document.getElementById("pl-dur-sep"),
+    plTotalDur: document.getElementById("pl-total-dur"),
+    plNote: document.getElementById("pl-note"),
+    btnSwitchSingle: document.getElementById("btn-switch-single"),
+    plTabMp3: document.getElementById("pl-tab-mp3"),
+    plTabMp4: document.getElementById("pl-tab-mp4"),
+    plQualityLabel: document.getElementById("pl-quality-label"),
+    plQualityGrid: document.getElementById("pl-quality-grid"),
+    plOptionsBar: document.getElementById("pl-options-bar"),
+    plOptSubfolder: document.getElementById("pl-opt-subfolder"),
+    plWrapThumb: document.getElementById("pl-wrap-thumb"),
+    plWrapMeta: document.getElementById("pl-wrap-meta"),
+    plOptEmbedThumb: document.getElementById("pl-opt-embed-thumb"),
+    plOptEmbedMeta: document.getElementById("pl-opt-embed-meta"),
+    plSelectedCount: document.getElementById("pl-selected-count"),
+    plSearch: document.getElementById("pl-search"),
+    btnPlSelectAll: document.getElementById("btn-pl-select-all"),
+    btnPlSelectNone: document.getElementById("btn-pl-select-none"),
+    plItemList: document.getElementById("pl-item-list"),
+    btnDownloadPlaylist: document.getElementById("btn-download-playlist"),
+    btnDownloadPlaylistText: document.getElementById("btn-download-playlist-text"),
+
     taskCount: document.getElementById("task-count"),
+    taskActiveBadge: document.getElementById("task-active-badge"),
+    btnCancelAll: document.getElementById("btn-cancel-all"),
     btnClearFinished: document.getElementById("btn-clear-finished"),
     emptyState: document.getElementById("empty-state"),
     taskList: document.getElementById("task-list"),
@@ -147,6 +183,9 @@
     el.optEmbedThumb.checked = Boolean(state.settings.embed_thumbnail);
     el.optEmbedMeta.checked = Boolean(state.settings.embed_metadata);
     el.id3Fields.classList.toggle("hidden", !el.optEmbedMeta.checked);
+    el.plOptEmbedThumb.checked = Boolean(state.settings.embed_thumbnail);
+    el.plOptEmbedMeta.checked = Boolean(state.settings.embed_metadata);
+    el.plOptSubfolder.checked = state.settings.playlist_subfolder !== false;
   }
 
   function setInspectError(msg) {
@@ -170,7 +209,7 @@
     return /^(https?:\/\/)?(www\.|m\.|music\.)?(youtube\.com|youtu\.be)\//i.test((text || "").trim());
   }
 
-  async function inspectUrl(rawUrl) {
+  async function inspectUrl(rawUrl, mode = "auto") {
     const url = (rawUrl || el.urlInput.value).trim();
     if (!url) {
       setInspectError("請先貼上 YouTube 或 YouTube Music 連結。");
@@ -183,11 +222,24 @@
     try {
       const res = await api("/api/inspect", {
         method: "POST",
-        body: JSON.stringify({ url }),
+        body: JSON.stringify({ url, mode }),
       });
-      state.video = res.video;
-      state.selectedFormat = state.settings.last_format === "mp4" ? "mp4" : "mp3";
-      renderPreview();
+      if (res.kind === "playlist" && res.playlist) {
+        state.video = null;
+        state.playlist = res.playlist;
+        state.playlistFormat = state.settings.last_format === "mp4" ? "mp4" : "mp3";
+        state.playlistFilter = "";
+        el.plSearch.value = "";
+        state.selectedPlaylistKeys = new Set(res.playlist.items.map((item) => playlistItemKey(item)));
+        el.previewCard.classList.add("hidden");
+        renderPlaylistPreview();
+      } else {
+        state.playlist = null;
+        state.video = res.video;
+        state.selectedFormat = state.settings.last_format === "mp4" ? "mp4" : "mp3";
+        el.playlistCard.classList.add("hidden");
+        renderPreview();
+      }
     } catch (err) {
       setInspectError(err.message);
     } finally {
@@ -327,6 +379,237 @@
     }
   }
 
+  // ---- Playlist Preview & Batch Download ----
+  function playlistItemKey(item) {
+    return `${item.index}:${item.id || item.url}`;
+  }
+
+  function getFilteredPlaylistItems() {
+    const pl = state.playlist;
+    if (!pl) return [];
+    const q = state.playlistFilter.trim().toLowerCase();
+    if (!q) return pl.items;
+    return pl.items.filter(
+      (item) =>
+        (item.title || "").toLowerCase().includes(q) ||
+        (item.channel || "").toLowerCase().includes(q)
+    );
+  }
+
+  function renderPlaylistPreview() {
+    const pl = state.playlist;
+    if (!pl) {
+      el.playlistCard.classList.add("hidden");
+      return;
+    }
+
+    el.plThumb.src = pl.thumbnail || "";
+    el.plCountPill.textContent = `${pl.count} 首`;
+    el.plTitle.textContent = pl.title || "YouTube 播放清單";
+    el.plTitle.title = pl.title || "";
+    el.plChannel.textContent = pl.channel || "YouTube 播放清單";
+
+    if (pl.total_duration_text) {
+      el.plTotalDur.textContent = `總時長 ${pl.total_duration_text}`;
+      el.plDurSep.classList.remove("hidden");
+    } else {
+      el.plTotalDur.textContent = "";
+      el.plDurSep.classList.add("hidden");
+    }
+
+    el.btnSwitchSingle.classList.toggle("hidden", !pl.has_video_param);
+
+    const notes = [];
+    if (pl.skipped_count > 0) {
+      notes.push(`已自動略過 ${pl.skipped_count} 首私人或已移除影片`);
+    }
+    if (pl.truncated) {
+      notes.push(`清單項目較多，已載入前 ${pl.max_items} 首`);
+    }
+    if (pl.is_mix) {
+      notes.push("此為 YouTube 自動合輯（Mix），清單內容可能隨時間變動");
+    }
+    if (notes.length > 0) {
+      el.plNote.textContent = notes.join(" · ");
+      el.plNote.classList.remove("hidden");
+    } else {
+      el.plNote.textContent = "";
+      el.plNote.classList.add("hidden");
+    }
+
+    el.plOptEmbedThumb.checked = Boolean(state.settings.embed_thumbnail);
+    el.plOptEmbedMeta.checked = Boolean(state.settings.embed_metadata);
+    el.plOptSubfolder.checked = state.settings.playlist_subfolder !== false;
+
+    el.playlistCard.classList.remove("hidden");
+    selectPlaylistFormat(state.playlistFormat);
+  }
+
+  function selectPlaylistFormat(fmt) {
+    state.playlistFormat = fmt === "mp4" ? "mp4" : "mp3";
+    el.plTabMp3.classList.toggle("active", state.playlistFormat === "mp3");
+    el.plTabMp4.classList.toggle("active", state.playlistFormat === "mp4");
+    el.plWrapThumb.classList.toggle("hidden", state.playlistFormat !== "mp3");
+    el.plWrapMeta.classList.toggle("hidden", state.playlistFormat !== "mp3");
+    el.plOptionsBar.classList.toggle("hidden", state.remote && state.playlistFormat !== "mp3");
+    el.plQualityLabel.textContent = state.playlistFormat === "mp3" ? "MP3 音質選擇" : "MP4 畫質選擇";
+    el.btnDownloadPlaylist.classList.toggle("mp4-mode", state.playlistFormat === "mp4");
+
+    const pl = state.playlist;
+    if (!pl) return;
+
+    const options = state.playlistFormat === "mp3" ? pl.audio_qualities : pl.video_qualities;
+    const preferred =
+      state.playlistFormat === "mp3"
+        ? state.settings.last_mp3_quality || "320"
+        : state.settings.last_mp4_quality || "1080";
+
+    const match = options.find((o) => o.value === preferred);
+    state.playlistQuality =
+      match ? match.value : options[0]?.value || (state.playlistFormat === "mp3" ? "320" : "best");
+
+    renderPlaylistQualityPills(options);
+    renderPlaylistItems();
+    updatePlaylistSelectionSummary();
+  }
+
+  function renderPlaylistQualityPills(options) {
+    el.plQualityGrid.innerHTML = "";
+    for (const opt of options) {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = `quality-pill ${state.playlistFormat}${opt.value === state.playlistQuality ? " active" : ""}`;
+      btn.innerHTML = `
+        <span class="q-title">${escapeHtml(opt.label)}</span>
+        <span class="q-desc">${escapeHtml(opt.desc)}</span>
+      `;
+      btn.addEventListener("click", () => {
+        state.playlistQuality = opt.value;
+        el.plQualityGrid.querySelectorAll(".quality-pill").forEach((p) => p.classList.remove("active"));
+        btn.classList.add("active");
+        updatePlaylistSelectionSummary();
+      });
+      el.plQualityGrid.appendChild(btn);
+    }
+  }
+
+  function renderPlaylistItems() {
+    const items = getFilteredPlaylistItems();
+    const isMp4 = state.playlistFormat === "mp4";
+    el.plItemList.innerHTML = "";
+
+    if (items.length === 0) {
+      el.plItemList.innerHTML = `<div class="pl-empty-filter">找不到符合「${escapeHtml(state.playlistFilter)}」的曲目</div>`;
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    for (const item of items) {
+      const key = playlistItemKey(item);
+      const checked = state.selectedPlaylistKeys.has(key);
+      const row = document.createElement("label");
+      row.className = `pl-row${checked ? " checked" : ""}${isMp4 ? " mp4-theme" : ""}`;
+      row.innerHTML = `
+        <input type="checkbox" class="pl-check" ${checked ? "checked" : ""} />
+        <span class="pl-idx">${String(item.index).padStart(2, "0")}</span>
+        <span class="pl-thumb">
+          ${item.thumbnail ? `<img src="${escapeHtml(item.thumbnail)}" alt="" loading="lazy" />` : ""}
+        </span>
+        <span class="pl-info">
+          <span class="pl-item-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
+          <span class="pl-item-channel">${escapeHtml(item.channel || "")}</span>
+        </span>
+        <span class="pl-item-dur">${escapeHtml(item.duration_text || "")}</span>
+      `;
+      const cb = row.querySelector(".pl-check");
+      cb.addEventListener("change", () => {
+        if (cb.checked) {
+          state.selectedPlaylistKeys.add(key);
+          row.classList.add("checked");
+        } else {
+          state.selectedPlaylistKeys.delete(key);
+          row.classList.remove("checked");
+        }
+        updatePlaylistSelectionSummary();
+      });
+      frag.appendChild(row);
+    }
+    el.plItemList.appendChild(frag);
+  }
+
+  function updatePlaylistSelectionSummary() {
+    const pl = state.playlist;
+    if (!pl) return;
+    const total = pl.items.length;
+    const selected = state.selectedPlaylistKeys.size;
+    el.plSelectedCount.textContent = `已選 ${selected} / ${total} 首`;
+
+    el.btnDownloadPlaylist.disabled = selected === 0;
+    if (selected === 0) {
+      el.btnDownloadPlaylistText.textContent = "請至少勾選一首曲目";
+      return;
+    }
+    if (state.playlistFormat === "mp3") {
+      el.btnDownloadPlaylistText.textContent = `開始下載已選取的 ${selected} 首 MP3 (${state.playlistQuality} kbps)`;
+    } else {
+      const qLabel = state.playlistQuality === "best" ? "最高畫質" : `${state.playlistQuality}p`;
+      el.btnDownloadPlaylistText.textContent = `開始下載已選取的 ${selected} 支 MP4 (${qLabel})`;
+    }
+  }
+
+  async function startBatchDownload() {
+    const pl = state.playlist;
+    if (!pl) return;
+    const selectedItems = pl.items.filter((item) =>
+      state.selectedPlaylistKeys.has(playlistItemKey(item))
+    );
+    if (selectedItems.length === 0) {
+      showToast("請至少勾選一首曲目", "error");
+      return;
+    }
+
+    el.btnDownloadPlaylist.disabled = true;
+    try {
+      const payload = {
+        items: selectedItems,
+        format: state.playlistFormat,
+        quality: state.playlistQuality,
+        embed_thumbnail: el.plOptEmbedThumb.checked,
+        embed_metadata: el.plOptEmbedMeta.checked,
+        playlist_title: pl.title,
+        create_subfolder: state.remote ? false : el.plOptSubfolder.checked,
+      };
+
+      const res = await api("/api/download-batch", {
+        method: "POST",
+        body: JSON.stringify(payload),
+      });
+
+      state.settings.last_format = payload.format;
+      if (payload.format === "mp3") state.settings.last_mp3_quality = payload.quality;
+      else state.settings.last_mp4_quality = payload.quality;
+      state.settings.embed_thumbnail = payload.embed_thumbnail;
+      state.settings.embed_metadata = payload.embed_metadata;
+      if (!state.remote) state.settings.playlist_subfolder = payload.create_subfolder;
+
+      const created = res.tasks || [];
+      if (state.remote && created.length === 1) {
+        rememberMyTask(created[0].id);
+      }
+
+      if (state.remote && created.length > 1) {
+        showToast(`已加入 ${created.length} 首下載，完成後可於下方逐一點擊「存到手機」`, "success");
+      } else {
+        const subHint = !state.remote && payload.create_subfolder ? `（儲存至「${pl.title}」子資料夾）` : "";
+        showToast(`已加入 ${created.length} 個下載任務${subHint}`, "success");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    } finally {
+      updatePlaylistSelectionSummary();
+    }
+  }
+
   async function retryTask(task) {
     try {
       const payload = {
@@ -343,7 +626,13 @@
         meta_title: task.meta_title,
         meta_artist: task.meta_artist,
         meta_album: task.meta_album,
+        auto_tags: Boolean(task.auto_tags),
+        fallback_album: task.fallback_album || "",
+        playlist_title: task.playlist_title || "",
       };
+      if (!state.remote && task.output_dir) {
+        payload.output_dir = task.output_dir;
+      }
       const res = await api("/api/download", {
         method: "POST",
         body: JSON.stringify(payload),
@@ -375,6 +664,13 @@
   function renderTasks() {
     el.taskCount.textContent = String(state.tasks.length);
     el.emptyState.classList.toggle("hidden", state.tasks.length > 0);
+
+    const activeCount = state.tasks.filter((t) =>
+      ["queued", "downloading", "converting", "tagging"].includes(t.status)
+    ).length;
+    el.taskActiveBadge.textContent = `進行中 ${activeCount}`;
+    el.taskActiveBadge.classList.toggle("hidden", activeCount === 0);
+    el.btnCancelAll.classList.toggle("hidden", activeCount === 0);
 
     const hasFinished = state.tasks.some((t) =>
       ["completed", "cancelled", "error"].includes(t.status)
@@ -449,6 +745,9 @@
 
       const thumbSrc = task.thumbnail || "";
       const displayTitle = task.format === "mp3" && task.meta_title ? task.meta_title : task.title;
+      const playlistTag = task.playlist_title
+        ? `<span class="task-playlist-tag" title="${escapeHtml(task.playlist_title)}">${escapeHtml(task.playlist_title)}</span>`
+        : "";
 
       item.innerHTML = `
         <div class="task-thumb">
@@ -459,6 +758,7 @@
           <div class="task-top">
             <span class="task-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
             <span class="task-quality">${escapeHtml(task.quality_badge || task.quality)}</span>
+            ${playlistTag}
           </div>
           <div class="progress-track">
             <div class="progress-fill ${fillClass}" style="width: ${widthPct}%"></div>
@@ -664,6 +964,53 @@
   });
 
   el.btnDownload.addEventListener("click", startDownloadFromPreview);
+
+  el.btnLoadPlaylist.addEventListener("click", () => {
+    const url = (state.video && state.video.original_url) || el.urlInput.value;
+    inspectUrl(url, "playlist");
+  });
+
+  el.btnSwitchSingle.addEventListener("click", () => {
+    const url = (state.playlist && state.playlist.url) || el.urlInput.value;
+    inspectUrl(url, "single");
+  });
+
+  el.plTabMp3.addEventListener("click", () => selectPlaylistFormat("mp3"));
+  el.plTabMp4.addEventListener("click", () => selectPlaylistFormat("mp4"));
+
+  el.plSearch.addEventListener("input", () => {
+    state.playlistFilter = el.plSearch.value;
+    renderPlaylistItems();
+  });
+
+  el.btnPlSelectAll.addEventListener("click", () => {
+    for (const item of getFilteredPlaylistItems()) {
+      state.selectedPlaylistKeys.add(playlistItemKey(item));
+    }
+    renderPlaylistItems();
+    updatePlaylistSelectionSummary();
+  });
+
+  el.btnPlSelectNone.addEventListener("click", () => {
+    for (const item of getFilteredPlaylistItems()) {
+      state.selectedPlaylistKeys.delete(playlistItemKey(item));
+    }
+    renderPlaylistItems();
+    updatePlaylistSelectionSummary();
+  });
+
+  el.btnDownloadPlaylist.addEventListener("click", startBatchDownload);
+
+  el.btnCancelAll.addEventListener("click", async () => {
+    try {
+      const res = await api("/api/tasks/cancel-all", { method: "POST" });
+      if (res.cancelled > 0) {
+        showToast(`已取消 ${res.cancelled} 個進行中或排隊中的任務`, "info");
+      }
+    } catch (err) {
+      showToast(err.message, "error");
+    }
+  });
 
   el.btnChooseFolder.addEventListener("click", async () => {
     try {

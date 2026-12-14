@@ -17,6 +17,8 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
+from urllib.parse import parse_qs, urlparse
+
 import yt_dlp
 from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TDRC, TIT2, TPE1
 
@@ -42,6 +44,19 @@ VIDEO_HEIGHT_LABELS = {
     360: ("360p", "流暢"),
     240: ("240p", "低畫質"),
 }
+
+PLAYLIST_VIDEO_QUALITIES = [
+    {"value": "best", "label": "最高畫質", "desc": "自動選擇最佳解析度"},
+    {"value": "2160", "label": "2160p", "desc": "4K UHD"},
+    {"value": "1440", "label": "1440p", "desc": "2K QHD"},
+    {"value": "1080", "label": "1080p", "desc": "Full HD"},
+    {"value": "720", "label": "720p", "desc": "HD"},
+    {"value": "480", "label": "480p", "desc": "標清"},
+    {"value": "360", "label": "360p", "desc": "流暢"},
+]
+
+MAX_PLAYLIST_ITEMS = 200
+HISTORY_LIMIT = 200
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -188,6 +203,10 @@ def friendly_error(err: Exception) -> str:
     lower = msg.lower()
     if "private video" in lower:
         return "此影片為私人影片，無法下載。"
+    if "the playlist does not exist" in lower or "playlist does not exist" in lower:
+        return "找不到此播放清單，可能已被刪除或設為私人清單。"
+    if "this playlist type is unviewable" in lower:
+        return "此類型的播放清單（例如私人或系統清單）無法公開讀取。"
     if "video unavailable" in lower or "this video is not available" in lower:
         return "此影片無法使用或已被移除。"
     if "sign in to confirm your age" in lower or "age-restricted" in lower:
@@ -319,8 +338,172 @@ def validate_url(url: str) -> str:
     return cleaned
 
 
-def inspect_url(url: str) -> dict[str, Any]:
+def parse_youtube_url_hints(url: str) -> dict[str, Any]:
+    """Detect whether a URL is a pure playlist, a video inside a playlist, or a single video."""
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").lower().rstrip("/")
+    qs = parse_qs(parsed.query)
+    list_id = (qs.get("list") or [""])[0].strip()
+    video_id = (qs.get("v") or [""])[0].strip()
+
+    is_yt = any(d in host for d in ("youtube.com", "youtu.be"))
+    has_video = bool(video_id) or (
+        "youtu.be" in host and bool(path.strip("/"))
+    ) or path.startswith("/shorts/")
+    is_pure_playlist = is_yt and bool(list_id) and (path == "/playlist" or not has_video)
+    is_mix = list_id.upper().startswith("RD")
+    playlist_url = ""
+    if list_id and is_yt:
+        if is_mix:
+            playlist_url = url
+        else:
+            base_host = "music.youtube.com" if "music.youtube.com" in host else "www.youtube.com"
+            playlist_url = f"https://{base_host}/playlist?list={list_id}"
+
+    return {
+        "list_id": list_id,
+        "has_playlist": bool(list_id and is_yt),
+        "has_video": has_video,
+        "is_pure_playlist": is_pure_playlist,
+        "is_mix": is_mix,
+        "playlist_url": playlist_url,
+    }
+
+
+def _pick_thumbnail(info: dict[str, Any], video_id: str = "") -> str:
+    thumb = (info.get("thumbnail") or "").strip()
+    if thumb:
+        return thumb
+    thumbs = info.get("thumbnails") or []
+    for item in reversed(thumbs):
+        u = (item.get("url") or "").strip() if isinstance(item, dict) else ""
+        if u:
+            return u
+    if video_id:
+        return f"https://i.ytimg.com/vi/{video_id}/hqdefault.jpg"
+    return ""
+
+
+def _inspect_playlist(cleaned_url: str, hints: dict[str, Any]) -> dict[str, Any]:
+    target_url = hints["playlist_url"] or cleaned_url
+    opts = build_base_ydl_opts()
+    opts.update(
+        {
+            "skip_download": True,
+            "noplaylist": False,
+            "extract_flat": "in_playlist",
+            "playlistend": MAX_PLAYLIST_ITEMS + 1,
+        }
+    )
+
+    try:
+        with yt_dlp.YoutubeDL(opts) as ydl:
+            info = ydl.extract_info(target_url, download=False)
+    except Exception as exc:
+        raise RuntimeError(friendly_error(exc)) from exc
+
+    if not info:
+        raise RuntimeError("無法讀取播放清單資訊，請確認網址是否公開且有效。")
+
+    raw_entries = list(info.get("entries") or [])
+    truncated = len(raw_entries) > MAX_PLAYLIST_ITEMS
+    if truncated:
+        raw_entries = raw_entries[:MAX_PLAYLIST_ITEMS]
+
+    items: list[dict[str, Any]] = []
+    skipped_count = 0
+    total_duration = 0
+    unavail_titles = {"[private video]", "[deleted video]", "private video", "deleted video"}
+
+    for idx, entry in enumerate(raw_entries, start=1):
+        if not entry or not isinstance(entry, dict):
+            skipped_count += 1
+            continue
+
+        title = (entry.get("title") or "").strip()
+        if not title or title.lower() in unavail_titles:
+            skipped_count += 1
+            continue
+
+        vid = (entry.get("id") or "").strip()
+        entry_url = (entry.get("url") or entry.get("webpage_url") or "").strip()
+        if entry_url and not re.match(r"^https?://", entry_url, re.IGNORECASE):
+            if vid:
+                entry_url = f"https://www.youtube.com/watch?v={vid}"
+            else:
+                entry_url = f"https://www.youtube.com/watch?v={entry_url}"
+        elif not entry_url and vid:
+            entry_url = f"https://www.youtube.com/watch?v={vid}"
+
+        if not entry_url:
+            skipped_count += 1
+            continue
+
+        dur = entry.get("duration")
+        if isinstance(dur, (int, float)) and dur > 0:
+            total_duration += int(round(dur))
+
+        channel = (entry.get("channel") or entry.get("uploader") or "").strip()
+        if channel.endswith(" - Topic"):
+            channel = channel[: -len(" - Topic")].strip()
+        suggested_title, suggested_artist, suggested_album = clean_artist_and_title(entry)
+
+        items.append(
+            {
+                "index": idx,
+                "id": vid or f"item_{idx}",
+                "url": entry_url,
+                "title": title,
+                "channel": channel,
+                "duration": dur or 0,
+                "duration_text": format_duration(dur) if dur else "",
+                "thumbnail": _pick_thumbnail(entry, vid),
+                "suggested_title": suggested_title,
+                "suggested_artist": suggested_artist,
+                "suggested_album": suggested_album,
+            }
+        )
+
+    if not items:
+        raise RuntimeError("播放清單中沒有可下載的公開影片。")
+
+    playlist_title = (info.get("title") or "YouTube 播放清單").strip()
+    playlist_channel = (info.get("channel") or info.get("uploader") or "").strip()
+    playlist_thumb = _pick_thumbnail(info) or (items[0]["thumbnail"] if items else "")
+
+    return {
+        "kind": "playlist",
+        "id": info.get("id") or hints["list_id"] or "",
+        "url": cleaned_url,
+        "playlist_url": target_url,
+        "title": playlist_title,
+        "channel": playlist_channel,
+        "thumbnail": playlist_thumb,
+        "count": len(items),
+        "skipped_count": skipped_count,
+        "truncated": truncated,
+        "max_items": MAX_PLAYLIST_ITEMS,
+        "total_duration": total_duration,
+        "total_duration_text": format_duration(total_duration) if total_duration > 0 else "",
+        "has_video_param": hints["has_video"],
+        "is_mix": hints["is_mix"],
+        "items": items,
+        "audio_qualities": AUDIO_QUALITY_OPTIONS,
+        "video_qualities": PLAYLIST_VIDEO_QUALITIES,
+    }
+
+
+def inspect_url(url: str, mode: str = "auto") -> dict[str, Any]:
     cleaned_url = validate_url(url)
+    req_mode = (mode or "auto").strip().lower()
+    if req_mode not in {"auto", "single", "playlist"}:
+        req_mode = "auto"
+
+    hints = parse_youtube_url_hints(cleaned_url)
+    if req_mode == "playlist" or (req_mode == "auto" and hints["is_pure_playlist"]):
+        return _inspect_playlist(cleaned_url, hints)
+
     opts = build_base_ydl_opts()
     opts["skip_download"] = True
 
@@ -333,21 +516,23 @@ def inspect_url(url: str) -> dict[str, Any]:
     if not info:
         raise RuntimeError("無法讀取影片資訊，請確認網址是否正確。")
 
-    # If a playlist URL was pasted without a specific video, pick first entry or inform
+    # Fallback if extractor still returned a playlist container (e.g., channel/album URL without list= query)
     if info.get("_type") == "playlist" and info.get("entries"):
+        if req_mode != "single":
+            return _inspect_playlist(cleaned_url, hints)
         entries = [e for e in info["entries"] if e]
         if not entries:
             raise RuntimeError("找不到可下載的影片。")
         info = entries[0]
 
     suggested_title, suggested_artist, suggested_album = clean_artist_and_title(info)
-    thumbnail = info.get("thumbnail") or ""
-    if not thumbnail and info.get("thumbnails"):
-        thumbnail = info["thumbnails"][-1].get("url", "")
+    thumbnail = _pick_thumbnail(info, info.get("id") or "")
 
     return {
+        "kind": "video",
         "id": info.get("id") or "",
         "url": info.get("webpage_url") or cleaned_url,
+        "original_url": cleaned_url,
         "title": (info.get("title") or "未命名影片").strip(),
         "channel": (info.get("channel") or info.get("uploader") or "").strip(),
         "duration": info.get("duration") or 0,
@@ -362,7 +547,7 @@ def inspect_url(url: str) -> dict[str, Any]:
         "suggested_album": suggested_album,
         "audio_qualities": AUDIO_QUALITY_OPTIONS,
         "video_qualities": extract_video_qualities(info),
-        "has_playlist_param": "list=" in cleaned_url,
+        "has_playlist_param": hints["has_playlist"],
     }
 
 
@@ -491,6 +676,7 @@ class SettingsStore:
             "last_mp4_quality": "1080",
             "embed_thumbnail": True,
             "embed_metadata": True,
+            "playlist_subfolder": True,
             "phone_enabled": False,
         }
 
@@ -546,6 +732,7 @@ class SettingsStore:
                 "last_mp4_quality",
                 "embed_thumbnail",
                 "embed_metadata",
+                "playlist_subfolder",
             }
             for k, v in patch.items():
                 if k in allowed:
@@ -577,7 +764,7 @@ class DownloadManager:
             items = json.loads(HISTORY_FILE.read_text(encoding="utf-8"))
             if not isinstance(items, list):
                 return
-            for item in items[:100]:
+            for item in items[:HISTORY_LIMIT]:
                 tid = item.get("id")
                 if not tid:
                     continue
@@ -594,7 +781,7 @@ class DownloadManager:
                 self._tasks[tid]
                 for tid in self._order
                 if self._tasks[tid].get("status") == "completed"
-            ][:100]
+            ][:HISTORY_LIMIT]
         try:
             HISTORY_FILE.write_text(
                 json.dumps(completed, ensure_ascii=False, indent=2),
@@ -660,6 +847,8 @@ class DownloadManager:
         quality = str(payload.get("quality") or ("320" if fmt == "mp3" else "1080"))
         if fmt == "mp3" and quality not in {"320", "256", "192", "128"}:
             quality = "320"
+        elif fmt == "mp4" and quality != "best" and not quality.isdigit():
+            quality = "1080"
 
         cfg = self.settings.get()
         output_dir = Path(payload.get("output_dir") or cfg["download_dir"])
@@ -701,6 +890,9 @@ class DownloadManager:
             "meta_title": meta_title,
             "meta_artist": meta_artist,
             "meta_album": meta_album,
+            "auto_tags": bool(payload.get("auto_tags", False)),
+            "fallback_album": (payload.get("fallback_album") or "").strip(),
+            "playlist_title": (payload.get("playlist_title") or "").strip(),
             "output_dir": str(output_dir),
             "status": "queued",
             "status_text": "排隊等待下載...",
@@ -725,6 +917,147 @@ class DownloadManager:
         self._broadcast("task_update", dict(task))
         self._executor.submit(self._run_task, task_id, cancel_event)
         return dict(task)
+
+    def start_batch_download(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+        raw_items = payload.get("items")
+        if not isinstance(raw_items, list) or not raw_items:
+            raise ValueError("請至少選擇一首歌曲或影片。")
+        if len(raw_items) > MAX_PLAYLIST_ITEMS:
+            raise ValueError(f"單次批次最多支援 {MAX_PLAYLIST_ITEMS} 個項目。")
+
+        fmt = str(payload.get("format", "mp3")).lower()
+        if fmt not in {"mp3", "mp4"}:
+            raise ValueError("僅支援 MP3 或 MP4 格式。")
+
+        quality = str(payload.get("quality") or ("320" if fmt == "mp3" else "1080"))
+        if fmt == "mp3" and quality not in {"320", "256", "192", "128"}:
+            quality = "320"
+        elif fmt == "mp4" and quality != "best" and not quality.isdigit():
+            quality = "1080"
+
+        embed_thumbnail = bool(payload.get("embed_thumbnail", True))
+        embed_metadata = bool(payload.get("embed_metadata", True))
+        create_subfolder = bool(payload.get("create_subfolder", True))
+        playlist_title = (payload.get("playlist_title") or "").strip()
+
+        cfg = self.settings.get()
+        base_dir = Path(payload.get("output_dir") or cfg["download_dir"]).resolve()
+        base_dir.mkdir(parents=True, exist_ok=True)
+        output_dir = base_dir
+        if create_subfolder and playlist_title:
+            safe_sub = sanitize_filename(playlist_title, max_len=80)
+            candidate = (base_dir / safe_sub).resolve()
+            if candidate.parent == base_dir:
+                candidate.mkdir(parents=True, exist_ok=True)
+                output_dir = candidate
+
+        # Persist user's preferences
+        patch: dict[str, Any] = {
+            "last_format": fmt,
+            "embed_thumbnail": embed_thumbnail,
+            "embed_metadata": embed_metadata,
+        }
+        if "create_subfolder" in payload and not payload.get("_remote"):
+            patch["playlist_subfolder"] = create_subfolder
+        if fmt == "mp3":
+            patch["last_mp3_quality"] = quality
+        else:
+            patch["last_mp4_quality"] = quality
+        self.settings.update(patch)
+
+        quality_badge = f"{quality} kbps" if fmt == "mp3" else ("最高畫質" if quality == "best" else f"{quality}p")
+        now_str = datetime.now().strftime("%Y/%m/%d %H:%M")
+
+        prepared: list[tuple[dict[str, Any], threading.Event]] = []
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            raw_url = (entry.get("url") or "").strip()
+            if not raw_url:
+                continue
+            url = validate_url(raw_url)
+            task_id = uuid.uuid4().hex[:10]
+            title = (entry.get("title") or "讀取中...").strip()
+            channel = (entry.get("channel") or "").strip()
+            meta_title = (entry.get("meta_title") or entry.get("suggested_title") or title).strip()
+            meta_artist = (entry.get("meta_artist") or entry.get("suggested_artist") or channel).strip()
+            meta_album = (entry.get("meta_album") or entry.get("suggested_album") or "").strip()
+
+            task: dict[str, Any] = {
+                "id": task_id,
+                "url": url,
+                "title": title,
+                "channel": channel,
+                "thumbnail": (entry.get("thumbnail") or "").strip(),
+                "duration_text": (entry.get("duration_text") or "").strip(),
+                "upload_date": (entry.get("upload_date") or "").strip(),
+                "format": fmt,
+                "quality": quality,
+                "quality_badge": quality_badge,
+                "embed_thumbnail": embed_thumbnail,
+                "embed_metadata": embed_metadata,
+                "meta_title": meta_title,
+                "meta_artist": meta_artist,
+                "meta_album": meta_album,
+                "auto_tags": True,
+                "fallback_album": playlist_title,
+                "playlist_title": playlist_title,
+                "output_dir": str(output_dir),
+                "status": "queued",
+                "status_text": "排隊等待下載...",
+                "progress": 0.0,
+                "speed_text": "",
+                "eta_text": "",
+                "size_text": "",
+                "file_path": "",
+                "file_name": "",
+                "file_size_text": "",
+                "file_exists": False,
+                "error": "",
+                "created_at": now_str,
+            }
+            prepared.append((task, threading.Event()))
+
+        if not prepared:
+            raise ValueError("沒有可下載的有效項目。")
+
+        # Keep playlist track order at the top of the queue (track 1 first)
+        with self._lock:
+            new_ids = []
+            for task, ev in prepared:
+                tid = task["id"]
+                self._tasks[tid] = task
+                self._cancel_events[tid] = ev
+                new_ids.append(tid)
+            self._order = new_ids + self._order
+
+        self._broadcast("tasks_sync", self.list_tasks())
+
+        for task, ev in prepared:
+            self._executor.submit(self._run_task, task["id"], ev)
+
+        return [dict(task) for task, _ in prepared]
+
+    def cancel_all_tasks(self) -> int:
+        count = 0
+        with self._lock:
+            for tid in self._order:
+                task = self._tasks.get(tid)
+                if not task:
+                    continue
+                if task["status"] in {"queued", "downloading", "converting", "tagging"}:
+                    ev = self._cancel_events.get(tid)
+                    if ev:
+                        ev.set()
+                    if task["status"] == "queued":
+                        task["status"] = "cancelled"
+                        task["status_text"] = "已取消"
+                    else:
+                        task["status_text"] = "正在取消..."
+                    count += 1
+        if count > 0:
+            self._broadcast("tasks_sync", self.list_tasks())
+        return count
 
     def cancel_task(self, task_id: str) -> bool:
         # _broadcast() takes self._lock itself, so it must run after the lock is released.
@@ -959,29 +1292,38 @@ class DownloadManager:
             if cancel_event.is_set():
                 raise DownloadCancelled("User cancelled")
 
-            # Refresh title/metadata if user downloaded directly without pre-inspecting
+            # Refresh title/metadata from full extracted info (especially valuable for playlist tracks)
             if info:
                 actual_title = (info.get("title") or task["title"]).strip()
+                actual_channel = (info.get("channel") or info.get("uploader") or task["channel"]).strip()
+                actual_thumb = _pick_thumbnail(info, info.get("id") or "") or task["thumbnail"]
                 suggested_title, suggested_artist, suggested_album = clean_artist_and_title(info)
-                if task["title"] in {"", "讀取中..."}:
+                auto_tags = bool(task.get("auto_tags"))
+
+                if task["title"] in {"", "讀取中..."} or auto_tags:
                     task["title"] = actual_title
                     self._update_task(
                         task_id,
                         title=actual_title,
-                        channel=(info.get("channel") or info.get("uploader") or "").strip(),
-                        thumbnail=info.get("thumbnail") or task["thumbnail"],
-                        duration_text=format_duration(info.get("duration")),
+                        channel=actual_channel,
+                        thumbnail=actual_thumb,
+                        duration_text=format_duration(info.get("duration")) if info.get("duration") else task["duration_text"],
                     )
-                if not task["meta_title"] or task["meta_title"] == "讀取中...":
-                    task["meta_title"] = suggested_title
-                if not task["meta_artist"]:
-                    task["meta_artist"] = suggested_artist
-                if not task["meta_album"]:
-                    task["meta_album"] = suggested_album
+                if auto_tags:
+                    task["meta_title"] = suggested_title or actual_title
+                    task["meta_artist"] = suggested_artist or actual_channel
+                    task["meta_album"] = suggested_album or task.get("fallback_album") or task["meta_album"]
+                else:
+                    if not task["meta_title"] or task["meta_title"] == "讀取中...":
+                        task["meta_title"] = suggested_title
+                    if not task["meta_artist"]:
+                        task["meta_artist"] = suggested_artist
+                    if not task["meta_album"]:
+                        task["meta_album"] = suggested_album or task.get("fallback_album") or ""
                 if not task["upload_date"]:
                     task["upload_date"] = info.get("upload_date") or ""
-                if not task["thumbnail"]:
-                    task["thumbnail"] = info.get("thumbnail") or ""
+                if actual_thumb:
+                    task["thumbnail"] = actual_thumb
 
             # Locate output media file inside temp_dir
             produced = temp_dir / f"media.{fmt}"

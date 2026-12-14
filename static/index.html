@@ -61,7 +61,7 @@
               id="url-input"
               type="text"
               inputmode="url"
-              placeholder="貼上 YouTube 或 YouTube Music 網址（例如 https://youtu.be/...）"
+              placeholder="貼上 YouTube 影片、音樂或播放清單網址（例如 youtu.be/... 或 playlist?list=...）"
               spellcheck="false"
             />
             <button id="btn-clear-url" class="btn-clear hidden" type="button" title="清除網址">
@@ -81,9 +81,9 @@
         <div id="inspect-error" class="inline-alert hidden" role="alert"></div>
 
         <div class="url-hints">
-          <span>支援 YouTube 影片、Shorts 與 YouTube Music 連結</span>
+          <span>支援 YouTube 影片、Shorts、YouTube Music 與完整播放清單 (Playlist)</span>
           <span class="dot">·</span>
-          <span>貼上後將自動解析可用畫質、音質與封面資訊</span>
+          <span>貼上後將自動解析可用畫質、音質與清單曲目</span>
         </div>
       </section>
 
@@ -103,8 +103,9 @@
                 <span id="preview-date-sep" class="dot hidden">·</span>
                 <span id="preview-date"></span>
               </div>
-              <div id="playlist-note" class="mini-note hidden">
-                偵測到播放清單連結，將僅下載目前這一首／支影片。
+              <div id="playlist-note" class="mini-note playlist-switch-note hidden">
+                <span>此連結包含播放清單</span>
+                <button id="btn-load-playlist" class="btn-note-action" type="button">載入整個清單</button>
               </div>
               <div id="live-note" class="mini-note warn hidden">
                 此為直播串流，可能無法直接下載。
@@ -190,14 +191,121 @@
         </div>
       </section>
 
+      <!-- Playlist Preview & Batch Download Card -->
+      <section id="playlist-card" class="card playlist-card hidden">
+        <div class="playlist-header">
+          <div class="playlist-thumb-wrap">
+            <img id="pl-thumb" src="" alt="播放清單封面" />
+            <span class="playlist-badge">PLAYLIST</span>
+            <span id="pl-count-pill" class="duration-badge">0 首</span>
+          </div>
+
+          <div class="playlist-head-info">
+            <div class="playlist-title-row">
+              <h2 id="pl-title" class="playlist-title"></h2>
+              <button id="btn-switch-single" class="btn-chip hidden" type="button">切回單曲</button>
+            </div>
+            <div class="preview-sub">
+              <span id="pl-channel"></span>
+              <span id="pl-dur-sep" class="dot hidden">·</span>
+              <span id="pl-total-dur"></span>
+            </div>
+            <div id="pl-note" class="mini-note hidden"></div>
+          </div>
+        </div>
+
+        <div class="playlist-controls">
+          <div class="playlist-control-row">
+            <div class="control-group">
+              <label class="control-label">批次下載格式</label>
+              <div class="segmented" role="tablist">
+                <button id="pl-tab-mp3" class="seg-btn active" type="button" data-format="mp3">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M9 18V5l12-2v13"/>
+                    <circle cx="6" cy="18" r="3"/>
+                    <circle cx="18" cy="16" r="3"/>
+                  </svg>
+                  <span>MP3 音訊</span>
+                </button>
+                <button id="pl-tab-mp4" class="seg-btn" type="button" data-format="mp4">
+                  <svg class="icon-sm" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="2" y="4" width="20" height="16" rx="3"/>
+                    <polygon points="10 9 15 12 10 15 10 9" fill="currentColor" stroke="none"/>
+                  </svg>
+                  <span>MP4 影片</span>
+                </button>
+              </div>
+            </div>
+
+            <div class="control-group">
+              <label id="pl-quality-label" class="control-label">MP3 音質選擇</label>
+              <div id="pl-quality-grid" class="quality-grid"></div>
+            </div>
+          </div>
+
+          <div id="pl-options-bar" class="mp3-panel playlist-options-bar">
+            <div class="toggle-row">
+              <label class="toggle-item desktop-only">
+                <input id="pl-opt-subfolder" type="checkbox" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-text">建立播放清單子資料夾</span>
+              </label>
+              <label id="pl-wrap-thumb" class="toggle-item">
+                <input id="pl-opt-embed-thumb" type="checkbox" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-text">每首嵌入封面縮圖</span>
+              </label>
+              <label id="pl-wrap-meta" class="toggle-item">
+                <input id="pl-opt-embed-meta" type="checkbox" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-text">自動寫入 ID3 標籤</span>
+              </label>
+            </div>
+          </div>
+        </div>
+
+        <div class="playlist-tracks-section">
+          <div class="playlist-toolbar">
+            <span id="pl-selected-count" class="pl-selected-count">已選 0 / 0 首</span>
+            <div class="playlist-toolbar-right">
+              <input
+                id="pl-search"
+                class="playlist-search"
+                type="text"
+                placeholder="篩選曲目..."
+                spellcheck="false"
+              />
+              <button id="btn-pl-select-all" class="btn-chip" type="button">全選</button>
+              <button id="btn-pl-select-none" class="btn-chip" type="button">全不選</button>
+            </div>
+          </div>
+          <div id="pl-item-list" class="playlist-list"></div>
+        </div>
+
+        <div class="download-cta-row">
+          <button id="btn-download-playlist" class="btn-download" type="button">
+            <svg class="icon-md" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
+              <polyline points="7 10 12 15 17 10"/>
+              <line x1="12" y1="15" x2="12" y2="3"/>
+            </svg>
+            <span id="btn-download-playlist-text">開始批次下載</span>
+          </button>
+        </div>
+      </section>
+
       <!-- Download Queue & History -->
       <section class="card queue-card">
         <div class="section-header">
           <div class="section-title-wrap">
             <h3>下載列表</h3>
             <span id="task-count" class="count-badge">0</span>
+            <span id="task-active-badge" class="active-badge hidden">進行中 0</span>
           </div>
-          <button id="btn-clear-finished" class="btn-text hidden" type="button">清除已完成項目</button>
+          <div class="queue-actions">
+            <button id="btn-cancel-all" class="btn-text danger hidden" type="button">全部取消</button>
+            <button id="btn-clear-finished" class="btn-text hidden" type="button">清除已完成項目</button>
+          </div>
         </div>
 
         <div id="empty-state" class="empty-state">

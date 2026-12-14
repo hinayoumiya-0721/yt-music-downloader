@@ -525,9 +525,13 @@ def make_handler(ctx: AppContext):
 
             if path == "/api/inspect":
                 url = body.get("url", "")
+                mode = body.get("mode", "auto")
                 try:
-                    info = inspect_url(url)
-                    self._send_json({"ok": True, "video": info})
+                    info = inspect_url(url, mode=mode)
+                    if info.get("kind") == "playlist":
+                        self._send_json({"ok": True, "kind": "playlist", "playlist": info})
+                    else:
+                        self._send_json({"ok": True, "kind": "video", "video": info})
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return
@@ -536,6 +540,8 @@ def make_handler(ctx: AppContext):
                 # A phone may not choose where files are written on the PC.
                 body.pop("output_dir", None)
                 body.pop("download_dir", None)
+                body["create_subfolder"] = False
+                body["_remote"] = True
 
             if path == "/api/phone":
                 try:
@@ -559,6 +565,19 @@ def make_handler(ctx: AppContext):
                     self._send_json({"ok": True, "task": task})
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/download-batch":
+                try:
+                    tasks = ctx.manager.start_batch_download(body)
+                    self._send_json({"ok": True, "tasks": tasks, "count": len(tasks)})
+                except Exception as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
+                return
+
+            if path == "/api/tasks/cancel-all":
+                cancelled = ctx.manager.cancel_all_tasks()
+                self._send_json({"ok": True, "cancelled": cancelled})
                 return
 
             if path.startswith("/api/tasks/") and path.endswith("/cancel"):
