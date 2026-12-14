@@ -198,6 +198,16 @@ body {
   border-color: var(--border-strong);
 }
 
+.btn-chip.accent-chip {
+  background: var(--green-soft);
+  border-color: rgba(34, 197, 94, 0.35);
+  color: #86efac;
+}
+
+.btn-chip.accent-chip:hover {
+  background: rgba(34, 197, 94, 0.24);
+}
+
 .btn-icon {
   width: 34px;
   height: 34px;
@@ -748,6 +758,49 @@ body {
   color: var(--text-2);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
+}
+
+.pl-row-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pl-done-tag {
+  padding: 1px 7px;
+  border-radius: 999px;
+  background: var(--green-soft);
+  border: 1px solid rgba(34, 197, 94, 0.35);
+  color: #86efac;
+  font-size: 11px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.pl-row.downloaded:not(.checked) {
+  opacity: 0.72;
+}
+
+.btn-load-more {
+  width: 100%;
+  margin-top: 12px;
+  height: 36px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  font-family: inherit;
+  cursor: pointer;
+  transition: background 0.15s, color 0.15s, border-color 0.15s;
+}
+
+.btn-load-more:hover {
+  background: var(--surface-3);
+  color: var(--text);
+  border-color: var(--border-strong);
 }
 
 /* Controls */

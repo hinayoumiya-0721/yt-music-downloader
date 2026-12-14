@@ -395,7 +395,7 @@ def make_handler(ctx: AppContext):
             length = int(self.headers.get("Content-Length") or 0)
             if length <= 0:
                 return {}
-            raw = self.rfile.read(min(length, 2_000_000))
+            raw = self.rfile.read(min(length, 10_000_000))
             if not raw:
                 return {}
             data = json.loads(raw.decode("utf-8"))
@@ -529,6 +529,7 @@ def make_handler(ctx: AppContext):
                 try:
                     info = inspect_url(url, mode=mode)
                     if info.get("kind") == "playlist":
+                        ctx.manager.annotate_playlist_existing(info)
                         self._send_json({"ok": True, "kind": "playlist", "playlist": info})
                     else:
                         self._send_json({"ok": True, "kind": "video", "video": info})
@@ -569,8 +570,16 @@ def make_handler(ctx: AppContext):
 
             if path == "/api/download-batch":
                 try:
-                    tasks = ctx.manager.start_batch_download(body)
-                    self._send_json({"ok": True, "tasks": tasks, "count": len(tasks)})
+                    result = ctx.manager.start_batch_download(body)
+                    tasks = result["tasks"]
+                    self._send_json(
+                        {
+                            "ok": True,
+                            "tasks": tasks,
+                            "count": len(tasks),
+                            "skipped_existing": result["skipped_existing"],
+                        }
+                    )
                 except Exception as exc:
                     self._send_json({"ok": False, "error": str(exc)}, status=HTTPStatus.BAD_REQUEST)
                 return

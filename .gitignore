@@ -13,6 +13,7 @@ ffmpeg-temp.zip
 downloads/
 settings.json
 history.json
+downloaded_index.json
 
 # OS & editor files
 .DS_Store

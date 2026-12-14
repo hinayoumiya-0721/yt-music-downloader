@@ -8,6 +8,7 @@
       embed_thumbnail: true,
       embed_metadata: true,
       playlist_subfolder: true,
+      playlist_skip_existing: true,
     },
     video: null,
     playlist: null,
@@ -17,6 +18,8 @@
     playlistQuality: "320",
     selectedPlaylistKeys: new Set(),
     playlistFilter: "",
+    playlistAutoHint: "",
+    visibleFinishedLimit: 80,
     tasks: [],
     inspecting: false,
     remote: false, // true when this page is open on a phone over Wi-Fi
@@ -93,12 +96,14 @@
     plQualityGrid: document.getElementById("pl-quality-grid"),
     plOptionsBar: document.getElementById("pl-options-bar"),
     plOptSubfolder: document.getElementById("pl-opt-subfolder"),
+    plOptSkipExisting: document.getElementById("pl-opt-skip-existing"),
     plWrapThumb: document.getElementById("pl-wrap-thumb"),
     plWrapMeta: document.getElementById("pl-wrap-meta"),
     plOptEmbedThumb: document.getElementById("pl-opt-embed-thumb"),
     plOptEmbedMeta: document.getElementById("pl-opt-embed-meta"),
     plSelectedCount: document.getElementById("pl-selected-count"),
     plSearch: document.getElementById("pl-search"),
+    btnPlSelectMissing: document.getElementById("btn-pl-select-missing"),
     btnPlSelectAll: document.getElementById("btn-pl-select-all"),
     btnPlSelectNone: document.getElementById("btn-pl-select-none"),
     plItemList: document.getElementById("pl-item-list"),
@@ -111,6 +116,7 @@
     btnClearFinished: document.getElementById("btn-clear-finished"),
     emptyState: document.getElementById("empty-state"),
     taskList: document.getElementById("task-list"),
+    btnShowMoreTasks: document.getElementById("btn-show-more-tasks"),
     toastContainer: document.getElementById("toast-container"),
 
     btnPhone: document.getElementById("btn-phone"),
@@ -186,6 +192,7 @@
     el.plOptEmbedThumb.checked = Boolean(state.settings.embed_thumbnail);
     el.plOptEmbedMeta.checked = Boolean(state.settings.embed_metadata);
     el.plOptSubfolder.checked = state.settings.playlist_subfolder !== false;
+    el.plOptSkipExisting.checked = state.settings.playlist_skip_existing !== false;
   }
 
   function setInspectError(msg) {
@@ -229,8 +236,21 @@
         state.playlist = res.playlist;
         state.playlistFormat = state.settings.last_format === "mp4" ? "mp4" : "mp3";
         state.playlistFilter = "";
+        state.playlistAutoHint = "";
         el.plSearch.value = "";
-        state.selectedPlaylistKeys = new Set(res.playlist.items.map((item) => playlistItemKey(item)));
+        el.plOptSubfolder.checked = state.settings.playlist_subfolder !== false;
+        el.plOptSkipExisting.checked = state.settings.playlist_skip_existing !== false;
+
+        const items = res.playlist.items || [];
+        const missingItems = items.filter((item) => !isPlaylistItemDownloaded(item));
+        const doneCount = items.length - missingItems.length;
+        if (doneCount > 0 && missingItems.length > 0 && el.plOptSkipExisting.checked) {
+          state.selectedPlaylistKeys = new Set(missingItems.map((item) => playlistItemKey(item)));
+          state.playlistAutoHint = `已偵測到 ${doneCount} 首已下載，已自動勾選尚未下載的 ${missingItems.length} 首`;
+        } else {
+          state.selectedPlaylistKeys = new Set(items.map((item) => playlistItemKey(item)));
+        }
+
         el.previewCard.classList.add("hidden");
         renderPlaylistPreview();
       } else {
@@ -384,6 +404,16 @@
     return `${item.index}:${item.id || item.url}`;
   }
 
+  function currentExistingKey() {
+    const scope = !state.remote && el.plOptSubfolder.checked ? "sub" : "root";
+    return `${state.playlistFormat}_${scope}`;
+  }
+
+  function isPlaylistItemDownloaded(item) {
+    if (!item || !item.existing) return false;
+    return Boolean(item.existing[currentExistingKey()]);
+  }
+
   function getFilteredPlaylistItems() {
     const pl = state.playlist;
     if (!pl) return [];
@@ -394,6 +424,34 @@
         (item.title || "").toLowerCase().includes(q) ||
         (item.channel || "").toLowerCase().includes(q)
     );
+  }
+
+  function renderPlaylistNotes() {
+    const pl = state.playlist;
+    if (!pl) return;
+    const notes = [];
+    if (state.playlistAutoHint) {
+      notes.push(state.playlistAutoHint);
+    }
+    if (pl.skipped_count > 0) {
+      notes.push(`已自動略過 ${pl.skipped_count} 首私人或已移除影片`);
+    }
+    if (pl.truncated) {
+      notes.push(
+        pl.is_mix
+          ? `自動合輯（Mix）最多載入前 ${pl.max_items} 首以避免無限循環`
+          : `清單項目較多，已載入前 ${pl.max_items} 首`
+      );
+    } else if (pl.is_mix) {
+      notes.push("此為 YouTube 自動合輯（Mix），清單內容可能隨時間變動");
+    }
+    if (notes.length > 0) {
+      el.plNote.textContent = notes.join(" · ");
+      el.plNote.classList.remove("hidden");
+    } else {
+      el.plNote.textContent = "";
+      el.plNote.classList.add("hidden");
+    }
   }
 
   function renderPlaylistPreview() {
@@ -418,28 +476,12 @@
     }
 
     el.btnSwitchSingle.classList.toggle("hidden", !pl.has_video_param);
-
-    const notes = [];
-    if (pl.skipped_count > 0) {
-      notes.push(`已自動略過 ${pl.skipped_count} 首私人或已移除影片`);
-    }
-    if (pl.truncated) {
-      notes.push(`清單項目較多，已載入前 ${pl.max_items} 首`);
-    }
-    if (pl.is_mix) {
-      notes.push("此為 YouTube 自動合輯（Mix），清單內容可能隨時間變動");
-    }
-    if (notes.length > 0) {
-      el.plNote.textContent = notes.join(" · ");
-      el.plNote.classList.remove("hidden");
-    } else {
-      el.plNote.textContent = "";
-      el.plNote.classList.add("hidden");
-    }
+    renderPlaylistNotes();
 
     el.plOptEmbedThumb.checked = Boolean(state.settings.embed_thumbnail);
     el.plOptEmbedMeta.checked = Boolean(state.settings.embed_metadata);
     el.plOptSubfolder.checked = state.settings.playlist_subfolder !== false;
+    el.plOptSkipExisting.checked = state.settings.playlist_skip_existing !== false;
 
     el.playlistCard.classList.remove("hidden");
     selectPlaylistFormat(state.playlistFormat);
@@ -451,7 +493,6 @@
     el.plTabMp4.classList.toggle("active", state.playlistFormat === "mp4");
     el.plWrapThumb.classList.toggle("hidden", state.playlistFormat !== "mp3");
     el.plWrapMeta.classList.toggle("hidden", state.playlistFormat !== "mp3");
-    el.plOptionsBar.classList.toggle("hidden", state.remote && state.playlistFormat !== "mp3");
     el.plQualityLabel.textContent = state.playlistFormat === "mp3" ? "MP3 音質選擇" : "MP4 畫質選擇";
     el.btnDownloadPlaylist.classList.toggle("mp4-mode", state.playlistFormat === "mp4");
 
@@ -507,8 +548,9 @@
     for (const item of items) {
       const key = playlistItemKey(item);
       const checked = state.selectedPlaylistKeys.has(key);
+      const downloaded = isPlaylistItemDownloaded(item);
       const row = document.createElement("label");
-      row.className = `pl-row${checked ? " checked" : ""}${isMp4 ? " mp4-theme" : ""}`;
+      row.className = `pl-row${checked ? " checked" : ""}${downloaded ? " downloaded" : ""}${isMp4 ? " mp4-theme" : ""}`;
       row.innerHTML = `
         <input type="checkbox" class="pl-check" ${checked ? "checked" : ""} />
         <span class="pl-idx">${String(item.index).padStart(2, "0")}</span>
@@ -519,7 +561,10 @@
           <span class="pl-item-title" title="${escapeHtml(item.title)}">${escapeHtml(item.title)}</span>
           <span class="pl-item-channel">${escapeHtml(item.channel || "")}</span>
         </span>
-        <span class="pl-item-dur">${escapeHtml(item.duration_text || "")}</span>
+        <span class="pl-row-right">
+          ${downloaded ? `<span class="pl-done-tag">已下載</span>` : ""}
+          <span class="pl-item-dur">${escapeHtml(item.duration_text || "")}</span>
+        </span>
       `;
       const cb = row.querySelector(".pl-check");
       cb.addEventListener("change", () => {
@@ -541,8 +586,14 @@
     const pl = state.playlist;
     if (!pl) return;
     const total = pl.items.length;
+    const downloadedTotal = pl.items.filter((item) => isPlaylistItemDownloaded(item)).length;
     const selected = state.selectedPlaylistKeys.size;
-    el.plSelectedCount.textContent = `已選 ${selected} / ${total} 首`;
+    el.plSelectedCount.textContent =
+      downloadedTotal > 0
+        ? `已選 ${selected} / ${total} 首（${downloadedTotal} 首已下載）`
+        : `已選 ${selected} / ${total} 首`;
+
+    el.btnPlSelectMissing.classList.toggle("hidden", downloadedTotal === 0 || downloadedTotal === total);
 
     el.btnDownloadPlaylist.disabled = selected === 0;
     if (selected === 0) {
@@ -578,6 +629,7 @@
         embed_metadata: el.plOptEmbedMeta.checked,
         playlist_title: pl.title,
         create_subfolder: state.remote ? false : el.plOptSubfolder.checked,
+        skip_existing: el.plOptSkipExisting.checked,
       };
 
       const res = await api("/api/download-batch", {
@@ -590,18 +642,26 @@
       else state.settings.last_mp4_quality = payload.quality;
       state.settings.embed_thumbnail = payload.embed_thumbnail;
       state.settings.embed_metadata = payload.embed_metadata;
-      if (!state.remote) state.settings.playlist_subfolder = payload.create_subfolder;
+      if (!state.remote) {
+        state.settings.playlist_subfolder = payload.create_subfolder;
+        state.settings.playlist_skip_existing = payload.skip_existing;
+      }
 
       const created = res.tasks || [];
+      const skipped = Number(res.skipped_existing || 0);
       if (state.remote && created.length === 1) {
         rememberMyTask(created[0].id);
       }
 
-      if (state.remote && created.length > 1) {
-        showToast(`已加入 ${created.length} 首下載，完成後可於下方逐一點擊「存到手機」`, "success");
+      if (created.length === 0 && skipped > 0) {
+        showToast(`所選的 ${skipped} 首皆已下載完成，無需重複下載`, "info");
+      } else if (state.remote && created.length > 1) {
+        const skipNote = skipped > 0 ? `已跳過 ${skipped} 首已下載，` : "";
+        showToast(`${skipNote}已加入 ${created.length} 首下載，完成後可逐一點擊「存到手機」`, "success");
       } else {
+        const skipNote = skipped > 0 ? `已跳過 ${skipped} 首已下載，` : "";
         const subHint = !state.remote && payload.create_subfolder ? `（儲存至「${pl.title}」子資料夾）` : "";
-        showToast(`已加入 ${created.length} 個下載任務${subHint}`, "success");
+        showToast(`${skipNote}已加入 ${created.length} 個下載任務${subHint}`, "success");
       }
     } catch (err) {
       showToast(err.message, "error");
@@ -645,11 +705,137 @@
     }
   }
 
+  function isTaskActive(task) {
+    return ["queued", "downloading", "converting", "tagging"].includes(task.status);
+  }
+
+  function updateTaskHeaderBadges() {
+    el.taskCount.textContent = String(state.tasks.length);
+    el.emptyState.classList.toggle("hidden", state.tasks.length > 0);
+
+    const activeCount = state.tasks.filter(isTaskActive).length;
+    el.taskActiveBadge.textContent = `進行中 ${activeCount}`;
+    el.taskActiveBadge.classList.toggle("hidden", activeCount === 0);
+    el.btnCancelAll.classList.toggle("hidden", activeCount === 0);
+
+    const hasFinished = state.tasks.some((t) =>
+      ["completed", "cancelled", "error"].includes(t.status)
+    );
+    el.btnClearFinished.classList.toggle("hidden", !hasFinished);
+  }
+
+  function buildTaskElement(task) {
+    const item = document.createElement("div");
+    item.className = "task-item";
+    item.dataset.id = task.id;
+
+    const isActive = isTaskActive(task);
+    const isIndeterminate = ["queued", "converting", "tagging"].includes(task.status);
+
+    let fillClass = task.format === "mp4" ? "mp4" : "mp3";
+    if (isIndeterminate) fillClass += " indeterminate";
+    else if (task.status === "completed") fillClass = "completed";
+    else if (task.status === "error") fillClass = "error";
+    else if (task.status === "cancelled") fillClass = "cancelled";
+
+    const widthPct =
+      task.status === "completed" ? 100 : Math.max(0, Math.min(100, Number(task.progress || 0)));
+
+    let metaHtml = "";
+    if (task.status === "downloading") {
+      const parts = [
+        `<span class="task-status-active">${escapeHtml(task.status_text)}</span>`,
+        `<span>${widthPct.toFixed(1)}%</span>`,
+      ];
+      if (task.speed_text) parts.push(`<span>${escapeHtml(task.speed_text)}</span>`);
+      if (task.size_text) parts.push(`<span>${escapeHtml(task.size_text)}</span>`);
+      if (task.eta_text) parts.push(`<span>剩餘 ${escapeHtml(task.eta_text)}</span>`);
+      metaHtml = parts.join(`<span class="dot">·</span>`);
+    } else if (task.status === "completed") {
+      const doneLabel = task.status_text && task.status_text !== "下載完成" ? task.status_text : "已完成";
+      const parts = [`<span class="task-status-ok">✓ ${escapeHtml(doneLabel)}</span>`];
+      if (task.file_size_text) parts.push(`<span>${escapeHtml(task.file_size_text)}</span>`);
+      if (task.file_name) parts.push(`<span title="${escapeHtml(task.file_path)}">${escapeHtml(task.file_name)}</span>`);
+      metaHtml = parts.join(`<span class="dot">·</span>`);
+    } else if (task.status === "error") {
+      metaHtml = `<span class="task-status-err">✕ ${escapeHtml(task.error || "下載失敗")}</span>`;
+    } else if (task.status === "cancelled") {
+      metaHtml = `<span>已取消下載</span>`;
+    } else {
+      metaHtml = `<span class="task-status-active">${escapeHtml(task.status_text || "處理中...")}</span>`;
+    }
+
+    let actionsHtml = "";
+    if (isActive) {
+      actionsHtml = `<button class="btn-action danger" data-action="cancel">取消</button>`;
+    } else if (task.status === "completed" && state.remote) {
+      const saveBtn =
+        task.file_exists === false
+          ? `<span class="task-status-err">電腦上的檔案已不存在</span>`
+          : `<a class="btn-action primary" href="${escapeHtml(fileUrl(task))}" download>存到手機</a>`;
+      actionsHtml = `
+        ${saveBtn}
+        <button class="btn-action icon-only" data-action="remove" title="移除記錄" aria-label="移除記錄">✕</button>
+      `;
+    } else if (task.status === "completed") {
+      actionsHtml = `
+        <button class="btn-action primary" data-action="play" title="以預設播放器開啟">播放</button>
+        <button class="btn-action" data-action="reveal" title="在檔案總管中顯示">開啟位置</button>
+        <button class="btn-action icon-only" data-action="remove" title="移除記錄">✕</button>
+      `;
+    } else {
+      actionsHtml = `
+        <button class="btn-action" data-action="retry">重試</button>
+        <button class="btn-action icon-only" data-action="remove" title="移除記錄">✕</button>
+      `;
+    }
+
+    const thumbSrc = task.thumbnail || "";
+    const displayTitle = task.format === "mp3" && task.meta_title ? task.meta_title : task.title;
+    const playlistTag = task.playlist_title
+      ? `<span class="task-playlist-tag" title="${escapeHtml(task.playlist_title)}">${escapeHtml(task.playlist_title)}</span>`
+      : "";
+
+    item.innerHTML = `
+      <div class="task-thumb">
+        ${thumbSrc ? `<img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" />` : ""}
+        <span class="task-fmt-tag ${escapeHtml(task.format)}">${escapeHtml(task.format)}</span>
+      </div>
+      <div class="task-body">
+        <div class="task-top">
+          <span class="task-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
+          <span class="task-quality">${escapeHtml(task.quality_badge || task.quality)}</span>
+          ${playlistTag}
+        </div>
+        <div class="progress-track">
+          <div class="progress-fill ${fillClass}" style="width: ${widthPct}%"></div>
+        </div>
+        <div class="task-meta">${metaHtml}</div>
+      </div>
+      <div class="task-actions">${actionsHtml}</div>
+    `;
+
+    item.querySelectorAll("button[data-action]").forEach((btn) => {
+      btn.addEventListener("click", () => handleTaskAction(btn.dataset.action, task));
+    });
+    return item;
+  }
+
   function upsertTask(task) {
     if (!task || !task.id) return;
     const idx = state.tasks.findIndex((t) => t.id === task.id);
     if (idx >= 0) {
+      const prevActive = isTaskActive(state.tasks[idx]);
+      const nowActive = isTaskActive(task);
       state.tasks[idx] = task;
+
+      // Fast O(1) in-place DOM update during rapid progress ticks
+      const mounted = el.taskList.querySelector(`.task-item[data-id="${CSS.escape(task.id)}"]`);
+      if (mounted && prevActive === nowActive) {
+        mounted.replaceWith(buildTaskElement(task));
+        updateTaskHeaderBadges();
+        return;
+      }
     } else {
       state.tasks.unshift(task);
     }
@@ -662,117 +848,30 @@
   }
 
   function renderTasks() {
-    el.taskCount.textContent = String(state.tasks.length);
-    el.emptyState.classList.toggle("hidden", state.tasks.length > 0);
-
-    const activeCount = state.tasks.filter((t) =>
-      ["queued", "downloading", "converting", "tagging"].includes(t.status)
-    ).length;
-    el.taskActiveBadge.textContent = `進行中 ${activeCount}`;
-    el.taskActiveBadge.classList.toggle("hidden", activeCount === 0);
-    el.btnCancelAll.classList.toggle("hidden", activeCount === 0);
-
-    const hasFinished = state.tasks.some((t) =>
-      ["completed", "cancelled", "error"].includes(t.status)
-    );
-    el.btnClearFinished.classList.toggle("hidden", !hasFinished);
+    updateTaskHeaderBadges();
 
     el.taskList.innerHTML = "";
+    const frag = document.createDocumentFragment();
+    let finishedShown = 0;
+    let hiddenFinished = 0;
+
     for (const task of state.tasks) {
-      const item = document.createElement("div");
-      item.className = "task-item";
-      item.dataset.id = task.id;
-
-      const isActive = ["queued", "downloading", "converting", "tagging"].includes(task.status);
-      const isIndeterminate = ["queued", "converting", "tagging"].includes(task.status);
-
-      let fillClass = task.format === "mp4" ? "mp4" : "mp3";
-      if (isIndeterminate) fillClass += " indeterminate";
-      else if (task.status === "completed") fillClass = "completed";
-      else if (task.status === "error") fillClass = "error";
-      else if (task.status === "cancelled") fillClass = "cancelled";
-
-      const widthPct =
-        task.status === "completed" ? 100 : Math.max(0, Math.min(100, Number(task.progress || 0)));
-
-      let metaHtml = "";
-      if (task.status === "downloading") {
-        const parts = [
-          `<span class="task-status-active">${escapeHtml(task.status_text)}</span>`,
-          `<span>${widthPct.toFixed(1)}%</span>`,
-        ];
-        if (task.speed_text) parts.push(`<span>${escapeHtml(task.speed_text)}</span>`);
-        if (task.size_text) parts.push(`<span>${escapeHtml(task.size_text)}</span>`);
-        if (task.eta_text) parts.push(`<span>剩餘 ${escapeHtml(task.eta_text)}</span>`);
-        metaHtml = parts.join(`<span class="dot">·</span>`);
-      } else if (task.status === "completed") {
-        const parts = [`<span class="task-status-ok">✓ 已完成</span>`];
-        if (task.file_size_text) parts.push(`<span>${escapeHtml(task.file_size_text)}</span>`);
-        if (task.file_name) parts.push(`<span title="${escapeHtml(task.file_path)}">${escapeHtml(task.file_name)}</span>`);
-        metaHtml = parts.join(`<span class="dot">·</span>`);
-      } else if (task.status === "error") {
-        metaHtml = `<span class="task-status-err">✕ ${escapeHtml(task.error || "下載失敗")}</span>`;
-      } else if (task.status === "cancelled") {
-        metaHtml = `<span>已取消下載</span>`;
+      if (isTaskActive(task)) {
+        frag.appendChild(buildTaskElement(task));
+      } else if (finishedShown < state.visibleFinishedLimit) {
+        frag.appendChild(buildTaskElement(task));
+        finishedShown += 1;
       } else {
-        metaHtml = `<span class="task-status-active">${escapeHtml(task.status_text || "處理中...")}</span>`;
+        hiddenFinished += 1;
       }
+    }
 
-      let actionsHtml = "";
-      if (isActive) {
-        actionsHtml = `<button class="btn-action danger" data-action="cancel">取消</button>`;
-      } else if (task.status === "completed" && state.remote) {
-        const saveBtn =
-          task.file_exists === false
-            ? `<span class="task-status-err">電腦上的檔案已不存在</span>`
-            : `<a class="btn-action primary" href="${escapeHtml(fileUrl(task))}" download>存到手機</a>`;
-        actionsHtml = `
-          ${saveBtn}
-          <button class="btn-action icon-only" data-action="remove" title="移除記錄" aria-label="移除記錄">✕</button>
-        `;
-      } else if (task.status === "completed") {
-        actionsHtml = `
-          <button class="btn-action primary" data-action="play" title="以預設播放器開啟">播放</button>
-          <button class="btn-action" data-action="reveal" title="在檔案總管中顯示">開啟位置</button>
-          <button class="btn-action icon-only" data-action="remove" title="移除記錄">✕</button>
-        `;
-      } else {
-        actionsHtml = `
-          <button class="btn-action" data-action="retry">重試</button>
-          <button class="btn-action icon-only" data-action="remove" title="移除記錄">✕</button>
-        `;
-      }
-
-      const thumbSrc = task.thumbnail || "";
-      const displayTitle = task.format === "mp3" && task.meta_title ? task.meta_title : task.title;
-      const playlistTag = task.playlist_title
-        ? `<span class="task-playlist-tag" title="${escapeHtml(task.playlist_title)}">${escapeHtml(task.playlist_title)}</span>`
-        : "";
-
-      item.innerHTML = `
-        <div class="task-thumb">
-          ${thumbSrc ? `<img src="${escapeHtml(thumbSrc)}" alt="" loading="lazy" />` : ""}
-          <span class="task-fmt-tag ${escapeHtml(task.format)}">${escapeHtml(task.format)}</span>
-        </div>
-        <div class="task-body">
-          <div class="task-top">
-            <span class="task-title" title="${escapeHtml(displayTitle)}">${escapeHtml(displayTitle)}</span>
-            <span class="task-quality">${escapeHtml(task.quality_badge || task.quality)}</span>
-            ${playlistTag}
-          </div>
-          <div class="progress-track">
-            <div class="progress-fill ${fillClass}" style="width: ${widthPct}%"></div>
-          </div>
-          <div class="task-meta">${metaHtml}</div>
-        </div>
-        <div class="task-actions">${actionsHtml}</div>
-      `;
-
-      item.querySelectorAll("button[data-action]").forEach((btn) => {
-        btn.addEventListener("click", () => handleTaskAction(btn.dataset.action, task));
-      });
-
-      el.taskList.appendChild(item);
+    el.taskList.appendChild(frag);
+    if (hiddenFinished > 0) {
+      el.btnShowMoreTasks.textContent = `顯示更多記錄（還有 ${hiddenFinished} 筆）`;
+      el.btnShowMoreTasks.classList.remove("hidden");
+    } else {
+      el.btnShowMoreTasks.classList.add("hidden");
     }
   }
 
@@ -815,9 +914,33 @@
     a.remove();
   }
 
+  function markPlaylistItemDownloaded(task) {
+    if (!state.playlist || !task || task.status !== "completed") return;
+    let changed = false;
+    const norm = (p) => String(p || "").replace(/[\\/]+$/, "").toLowerCase();
+    const isSub = Boolean(task.output_dir && norm(task.output_dir) !== norm(state.settings.download_dir));
+    const key = `${task.format}_${isSub ? "sub" : "root"}`;
+    for (const item of state.playlist.items || []) {
+      if (item.url === task.url) {
+        if (!item.existing) item.existing = {};
+        if (!item.existing[key]) {
+          item.existing[key] = true;
+          changed = true;
+        }
+      }
+    }
+    if (changed) {
+      renderPlaylistItems();
+      updatePlaylistSelectionSummary();
+    }
+  }
+
   function handleTaskUpdate(task) {
     const prev = state.tasks.find((t) => t.id === task.id);
     upsertTask(task);
+    if (task.status === "completed" && (!prev || prev.status !== "completed")) {
+      markPlaylistItemDownloaded(task);
+    }
     if (
       state.remote &&
       task.status === "completed" &&
@@ -978,9 +1101,27 @@
   el.plTabMp3.addEventListener("click", () => selectPlaylistFormat("mp3"));
   el.plTabMp4.addEventListener("click", () => selectPlaylistFormat("mp4"));
 
+  el.plOptSubfolder.addEventListener("change", () => {
+    renderPlaylistItems();
+    updatePlaylistSelectionSummary();
+  });
+
   el.plSearch.addEventListener("input", () => {
     state.playlistFilter = el.plSearch.value;
     renderPlaylistItems();
+  });
+
+  el.btnPlSelectMissing.addEventListener("click", () => {
+    for (const item of getFilteredPlaylistItems()) {
+      const key = playlistItemKey(item);
+      if (isPlaylistItemDownloaded(item)) {
+        state.selectedPlaylistKeys.delete(key);
+      } else {
+        state.selectedPlaylistKeys.add(key);
+      }
+    }
+    renderPlaylistItems();
+    updatePlaylistSelectionSummary();
   });
 
   el.btnPlSelectAll.addEventListener("click", () => {
@@ -1000,6 +1141,11 @@
   });
 
   el.btnDownloadPlaylist.addEventListener("click", startBatchDownload);
+
+  el.btnShowMoreTasks.addEventListener("click", () => {
+    state.visibleFinishedLimit += 100;
+    renderTasks();
+  });
 
   el.btnCancelAll.addEventListener("click", async () => {
     try {

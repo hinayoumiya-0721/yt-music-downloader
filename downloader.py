@@ -27,6 +27,7 @@ BIN_DIR = BASE_DIR / "bin"
 DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
 SETTINGS_FILE = BASE_DIR / "settings.json"
 HISTORY_FILE = BASE_DIR / "history.json"
+DOWNLOADED_INDEX_FILE = BASE_DIR / "downloaded_index.json"
 
 AUDIO_QUALITY_OPTIONS = [
     {"value": "320", "label": "320 kbps", "desc": "極致音質"},
@@ -55,8 +56,9 @@ PLAYLIST_VIDEO_QUALITIES = [
     {"value": "360", "label": "360p", "desc": "流暢"},
 ]
 
-MAX_PLAYLIST_ITEMS = 200
-HISTORY_LIMIT = 200
+MAX_PLAYLIST_ITEMS = 5000
+MAX_MIX_ITEMS = 200
+HISTORY_LIMIT = 1000
 
 CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
@@ -385,15 +387,160 @@ def _pick_thumbnail(info: dict[str, Any], video_id: str = "") -> str:
     return ""
 
 
+def extract_video_id(url: str) -> str:
+    """Extract YouTube video ID from watch, youtu.be, or shorts URLs."""
+    if not url:
+        return ""
+    try:
+        parsed = urlparse(url)
+    except Exception:
+        return ""
+    host = (parsed.netloc or "").lower()
+    path = (parsed.path or "").strip("/")
+    qs = parse_qs(parsed.query)
+    if "youtube.com" in host:
+        vid = (qs.get("v") or [""])[0].strip()
+        if vid:
+            return vid
+        if path.startswith("shorts/"):
+            return path.split("/", 1)[1].split("/")[0].strip()
+    if "youtu.be" in host and path:
+        return path.split("/")[0].strip()
+    return ""
+
+
+class DownloadedIndex:
+    """Persistent index of downloaded (output_dir, format, video_id) -> file_path."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._data: dict[str, dict[str, str]] = self._load()
+
+    def _load(self) -> dict[str, dict[str, str]]:
+        if not DOWNLOADED_INDEX_FILE.is_file():
+            return {}
+        try:
+            raw = json.loads(DOWNLOADED_INDEX_FILE.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                return raw
+        except Exception:
+            pass
+        return {}
+
+    def _save(self) -> None:
+        try:
+            DOWNLOADED_INDEX_FILE.write_text(
+                json.dumps(self._data, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+        except Exception:
+            pass
+
+    @staticmethod
+    def _bucket_key(output_dir: Path, fmt: str) -> str:
+        try:
+            norm = str(output_dir.resolve()).lower()
+        except Exception:
+            norm = str(output_dir).lower()
+        return f"{norm}|{fmt.lower()}"
+
+    def record(self, output_dir: Path, fmt: str, video_id: str, file_path: Path) -> None:
+        if not video_id:
+            return
+        key = self._bucket_key(output_dir, fmt)
+        with self._lock:
+            bucket = self._data.setdefault(key, {})
+            if bucket.get(video_id) != str(file_path):
+                bucket[video_id] = str(file_path)
+                self._save()
+
+    def record_many(self, entries: list[tuple[Path, str, str, Path]]) -> None:
+        if not entries:
+            return
+        changed = False
+        with self._lock:
+            for output_dir, fmt, video_id, file_path in entries:
+                if not video_id:
+                    continue
+                key = self._bucket_key(output_dir, fmt)
+                bucket = self._data.setdefault(key, {})
+                fp_str = str(file_path)
+                if bucket.get(video_id) != fp_str:
+                    bucket[video_id] = fp_str
+                    changed = True
+            if changed:
+                self._save()
+
+    def get_existing_ids(self, output_dir: Path, fmt: str) -> dict[str, Path]:
+        key = self._bucket_key(output_dir, fmt)
+        result: dict[str, Path] = {}
+        with self._lock:
+            bucket = dict(self._data.get(key) or {})
+        for vid, fp_str in bucket.items():
+            p = Path(fp_str)
+            if p.is_file():
+                result[vid] = p
+        return result
+
+
+def scan_folder_media_files(directory: Path, fmt: str) -> dict[str, Path]:
+    """Return lowercase filename -> Path for existing media files of `fmt` in `directory`."""
+    found: dict[str, Path] = {}
+    if not directory.is_dir():
+        return found
+    suffix = f".{fmt.lower()}"
+    try:
+        for entry in directory.iterdir():
+            if entry.is_file() and entry.suffix.lower() == suffix:
+                found[entry.name.lower()] = entry
+    except Exception:
+        pass
+    return found
+
+
+def resolve_playlist_output_dir(base_dir: Path, playlist_title: str, create_subfolder: bool) -> Path:
+    resolved_base = base_dir.resolve()
+    if create_subfolder and playlist_title:
+        safe_sub = sanitize_filename(playlist_title, max_len=80)
+        candidate = (resolved_base / safe_sub).resolve()
+        if candidate.parent == resolved_base:
+            return candidate
+    return resolved_base
+
+
+def match_existing_file(
+    item: dict[str, Any],
+    fmt: str,
+    existing_ids: dict[str, Path],
+    existing_files: dict[str, Path],
+) -> Path | None:
+    vid = (item.get("id") or "").strip() or extract_video_id(item.get("url") or "")
+    if vid and vid in existing_ids:
+        return existing_ids[vid]
+
+    ext = fmt.lower()
+    stems: list[str] = []
+    for field in ("meta_title", "suggested_title", "title"):
+        val = (item.get(field) or "").strip()
+        if val and val not in stems:
+            stems.append(val)
+    for stem in stems:
+        fname = f"{sanitize_filename(stem)}.{ext}".lower()
+        if fname in existing_files:
+            return existing_files[fname]
+    return None
+
+
 def _inspect_playlist(cleaned_url: str, hints: dict[str, Any]) -> dict[str, Any]:
     target_url = hints["playlist_url"] or cleaned_url
+    max_limit = MAX_MIX_ITEMS if hints["is_mix"] else MAX_PLAYLIST_ITEMS
     opts = build_base_ydl_opts()
     opts.update(
         {
             "skip_download": True,
             "noplaylist": False,
             "extract_flat": "in_playlist",
-            "playlistend": MAX_PLAYLIST_ITEMS + 1,
+            "playlistend": max_limit + 1,
         }
     )
 
@@ -407,9 +554,9 @@ def _inspect_playlist(cleaned_url: str, hints: dict[str, Any]) -> dict[str, Any]
         raise RuntimeError("無法讀取播放清單資訊，請確認網址是否公開且有效。")
 
     raw_entries = list(info.get("entries") or [])
-    truncated = len(raw_entries) > MAX_PLAYLIST_ITEMS
+    truncated = len(raw_entries) > max_limit
     if truncated:
-        raw_entries = raw_entries[:MAX_PLAYLIST_ITEMS]
+        raw_entries = raw_entries[:max_limit]
 
     items: list[dict[str, Any]] = []
     skipped_count = 0
@@ -483,7 +630,7 @@ def _inspect_playlist(cleaned_url: str, hints: dict[str, Any]) -> dict[str, Any]
         "count": len(items),
         "skipped_count": skipped_count,
         "truncated": truncated,
-        "max_items": MAX_PLAYLIST_ITEMS,
+        "max_items": max_limit,
         "total_duration": total_duration,
         "total_duration_text": format_duration(total_duration) if total_duration > 0 else "",
         "has_video_param": hints["has_video"],
@@ -677,6 +824,7 @@ class SettingsStore:
             "embed_thumbnail": True,
             "embed_metadata": True,
             "playlist_subfolder": True,
+            "playlist_skip_existing": True,
             "phone_enabled": False,
         }
 
@@ -733,6 +881,7 @@ class SettingsStore:
                 "embed_thumbnail",
                 "embed_metadata",
                 "playlist_subfolder",
+                "playlist_skip_existing",
             }
             for k, v in patch.items():
                 if k in allowed:
@@ -749,6 +898,7 @@ class SettingsStore:
 class DownloadManager:
     def __init__(self, settings: SettingsStore) -> None:
         self.settings = settings
+        self.index = DownloadedIndex()
         self._lock = threading.Lock()
         self._tasks: dict[str, dict[str, Any]] = {}
         self._order: list[str] = []
@@ -756,6 +906,86 @@ class DownloadManager:
         self._subscribers: list[queue.Queue[str]] = []
         self._executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="ytdl")
         self._load_history()
+        self._seed_index_from_tasks()
+
+    def _seed_index_from_tasks(self) -> None:
+        """Backfill DownloadedIndex from existing history.json items whose files still exist."""
+        with self._lock:
+            snapshot = list(self._tasks.values())
+        batch: list[tuple[Path, str, str, Path]] = []
+        for t in snapshot:
+            if t.get("status") != "completed":
+                continue
+            fp_str = t.get("file_path") or ""
+            if not fp_str:
+                continue
+            fp = Path(fp_str)
+            if not fp.is_file():
+                continue
+            vid = extract_video_id(t.get("url") or "")
+            fmt = (t.get("format") or fp.suffix.lstrip(".")).lower()
+            if vid and fmt in {"mp3", "mp4"}:
+                batch.append((fp.parent, fmt, vid, fp))
+        self.index.record_many(batch)
+
+    def _collect_existing_for_dir(self, output_dir: Path, fmt: str) -> tuple[dict[str, Path], dict[str, Path]]:
+        existing_ids = self.index.get_existing_ids(output_dir, fmt)
+        try:
+            target_resolved = str(output_dir.resolve()).lower()
+        except Exception:
+            target_resolved = str(output_dir).lower()
+
+        with self._lock:
+            tasks_snap = list(self._tasks.values())
+        for t in tasks_snap:
+            if t.get("status") != "completed":
+                continue
+            if (t.get("format") or "").lower() != fmt.lower():
+                continue
+            fp_str = t.get("file_path") or ""
+            if not fp_str:
+                continue
+            fp = Path(fp_str)
+            if not fp.is_file():
+                continue
+            try:
+                if str(fp.parent.resolve()).lower() != target_resolved:
+                    continue
+            except Exception:
+                continue
+            vid = extract_video_id(t.get("url") or "")
+            if vid and vid not in existing_ids:
+                existing_ids[vid] = fp
+
+        existing_files = scan_folder_media_files(output_dir, fmt)
+        return existing_ids, existing_files
+
+    def annotate_playlist_existing(self, playlist: dict[str, Any]) -> dict[str, Any]:
+        """Attach per-item already-downloaded flags for MP3/MP4 in root and subfolder."""
+        cfg = self.settings.get()
+        base_dir = Path(cfg["download_dir"])
+        pl_title = (playlist.get("title") or "").strip()
+        sub_dir = resolve_playlist_output_dir(base_dir, pl_title, create_subfolder=True)
+        root_dir = base_dir.resolve()
+
+        combos = {
+            "mp3_sub": ("mp3", sub_dir),
+            "mp3_root": ("mp3", root_dir),
+            "mp4_sub": ("mp4", sub_dir),
+            "mp4_root": ("mp4", root_dir),
+        }
+        lookups: dict[str, tuple[str, dict[str, Path], dict[str, Path]]] = {}
+        for key, (fmt, d) in combos.items():
+            ids_map, files_map = self._collect_existing_for_dir(d, fmt)
+            lookups[key] = (fmt, ids_map, files_map)
+
+        for item in playlist.get("items") or []:
+            flags: dict[str, bool] = {}
+            for key, (fmt, ids_map, files_map) in lookups.items():
+                flags[key] = match_existing_file(item, fmt, ids_map, files_map) is not None
+            item["existing"] = flags
+
+        return playlist
 
     def _load_history(self) -> None:
         if not HISTORY_FILE.is_file():
@@ -918,7 +1148,7 @@ class DownloadManager:
         self._executor.submit(self._run_task, task_id, cancel_event)
         return dict(task)
 
-    def start_batch_download(self, payload: dict[str, Any]) -> list[dict[str, Any]]:
+    def start_batch_download(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_items = payload.get("items")
         if not isinstance(raw_items, list) or not raw_items:
             raise ValueError("請至少選擇一首歌曲或影片。")
@@ -938,18 +1168,14 @@ class DownloadManager:
         embed_thumbnail = bool(payload.get("embed_thumbnail", True))
         embed_metadata = bool(payload.get("embed_metadata", True))
         create_subfolder = bool(payload.get("create_subfolder", True))
+        skip_existing = bool(payload.get("skip_existing", True))
         playlist_title = (payload.get("playlist_title") or "").strip()
 
         cfg = self.settings.get()
         base_dir = Path(payload.get("output_dir") or cfg["download_dir"]).resolve()
         base_dir.mkdir(parents=True, exist_ok=True)
-        output_dir = base_dir
-        if create_subfolder and playlist_title:
-            safe_sub = sanitize_filename(playlist_title, max_len=80)
-            candidate = (base_dir / safe_sub).resolve()
-            if candidate.parent == base_dir:
-                candidate.mkdir(parents=True, exist_ok=True)
-                output_dir = candidate
+        output_dir = resolve_playlist_output_dir(base_dir, playlist_title, create_subfolder)
+        output_dir.mkdir(parents=True, exist_ok=True)
 
         # Persist user's preferences
         patch: dict[str, Any] = {
@@ -957,18 +1183,29 @@ class DownloadManager:
             "embed_thumbnail": embed_thumbnail,
             "embed_metadata": embed_metadata,
         }
-        if "create_subfolder" in payload and not payload.get("_remote"):
-            patch["playlist_subfolder"] = create_subfolder
+        if not payload.get("_remote"):
+            if "create_subfolder" in payload:
+                patch["playlist_subfolder"] = create_subfolder
+            if "skip_existing" in payload:
+                patch["playlist_skip_existing"] = skip_existing
         if fmt == "mp3":
             patch["last_mp3_quality"] = quality
         else:
             patch["last_mp4_quality"] = quality
         self.settings.update(patch)
 
+        existing_ids: dict[str, Path] = {}
+        existing_files: dict[str, Path] = {}
+        if skip_existing:
+            existing_ids, existing_files = self._collect_existing_for_dir(output_dir, fmt)
+
         quality_badge = f"{quality} kbps" if fmt == "mp3" else ("最高畫質" if quality == "best" else f"{quality}p")
         now_str = datetime.now().strftime("%Y/%m/%d %H:%M")
 
         prepared: list[tuple[dict[str, Any], threading.Event]] = []
+        skipped_existing = 0
+        valid_count = 0
+
         for entry in raw_items:
             if not isinstance(entry, dict):
                 continue
@@ -976,6 +1213,17 @@ class DownloadManager:
             if not raw_url:
                 continue
             url = validate_url(raw_url)
+            valid_count += 1
+
+            if skip_existing:
+                matched = match_existing_file(entry, fmt, existing_ids, existing_files)
+                if matched is not None:
+                    vid = (entry.get("id") or "").strip() or extract_video_id(url)
+                    if vid:
+                        self.index.record(output_dir, fmt, vid, matched)
+                    skipped_existing += 1
+                    continue
+
             task_id = uuid.uuid4().hex[:10]
             title = (entry.get("title") or "讀取中...").strip()
             channel = (entry.get("channel") or "").strip()
@@ -1000,6 +1248,7 @@ class DownloadManager:
                 "meta_artist": meta_artist,
                 "meta_album": meta_album,
                 "auto_tags": True,
+                "skip_existing": skip_existing,
                 "fallback_album": playlist_title,
                 "playlist_title": playlist_title,
                 "output_dir": str(output_dir),
@@ -1018,8 +1267,11 @@ class DownloadManager:
             }
             prepared.append((task, threading.Event()))
 
-        if not prepared:
+        if valid_count == 0:
             raise ValueError("沒有可下載的有效項目。")
+
+        if not prepared:
+            return {"tasks": [], "skipped_existing": skipped_existing}
 
         # Keep playlist track order at the top of the queue (track 1 first)
         with self._lock:
@@ -1036,7 +1288,10 @@ class DownloadManager:
         for task, ev in prepared:
             self._executor.submit(self._run_task, task["id"], ev)
 
-        return [dict(task) for task, _ in prepared]
+        return {
+            "tasks": [dict(task) for task, _ in prepared],
+            "skipped_existing": skipped_existing,
+        }
 
     def cancel_all_tasks(self) -> int:
         count = 0
@@ -1364,14 +1619,26 @@ class DownloadManager:
             # Choose clean user-facing filename
             desired_stem = task["meta_title"] if (fmt == "mp3" and task["meta_title"]) else task["title"]
             final_ext = produced.suffix.lstrip(".") or fmt
-            final_path = get_unique_path(output_dir, sanitize_filename(desired_stem), final_ext)
-            shutil.move(str(produced), str(final_path))
+            safe_stem = sanitize_filename(desired_stem)
+            direct_target = output_dir / f"{safe_stem}.{final_ext}"
+            vid = (info.get("id") if isinstance(info, dict) else "") or extract_video_id(task["url"])
+
+            if task.get("skip_existing") and direct_target.is_file():
+                final_path = direct_target
+                status_text = "已存在（自動略過重複）"
+            else:
+                final_path = get_unique_path(output_dir, safe_stem, final_ext)
+                shutil.move(str(produced), str(final_path))
+                status_text = "下載完成"
+
+            if vid:
+                self.index.record(output_dir, fmt, vid, final_path)
 
             file_size = final_path.stat().st_size
             self._update_task(
                 task_id,
                 status="completed",
-                status_text="下載完成",
+                status_text=status_text,
                 progress=100.0,
                 speed_text="",
                 eta_text="",

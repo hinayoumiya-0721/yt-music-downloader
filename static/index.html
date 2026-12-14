@@ -250,6 +250,11 @@
                 <span class="toggle-track"></span>
                 <span class="toggle-text">建立播放清單子資料夾</span>
               </label>
+              <label class="toggle-item">
+                <input id="pl-opt-skip-existing" type="checkbox" checked />
+                <span class="toggle-track"></span>
+                <span class="toggle-text">自動跳過已下載檔案</span>
+              </label>
               <label id="pl-wrap-thumb" class="toggle-item">
                 <input id="pl-opt-embed-thumb" type="checkbox" checked />
                 <span class="toggle-track"></span>
@@ -275,6 +280,7 @@
                 placeholder="篩選曲目..."
                 spellcheck="false"
               />
+              <button id="btn-pl-select-missing" class="btn-chip accent-chip hidden" type="button">只選未下載</button>
               <button id="btn-pl-select-all" class="btn-chip" type="button">全選</button>
               <button id="btn-pl-select-none" class="btn-chip" type="button">全不選</button>
             </div>
@@ -321,6 +327,7 @@
         </div>
 
         <div id="task-list" class="task-list"></div>
+        <button id="btn-show-more-tasks" class="btn-load-more hidden" type="button">顯示更多記錄</button>
       </section>
     </main>
   </div>
