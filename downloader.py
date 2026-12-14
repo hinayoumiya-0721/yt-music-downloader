@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import queue
@@ -24,10 +25,43 @@ from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TALB, TDRC, TIT2, TPE1
 
 BASE_DIR = Path(__file__).resolve().parent
 BIN_DIR = BASE_DIR / "bin"
-DEFAULT_DOWNLOAD_DIR = BASE_DIR / "downloads"
 SETTINGS_FILE = BASE_DIR / "settings.json"
 HISTORY_FILE = BASE_DIR / "history.json"
 DOWNLOADED_INDEX_FILE = BASE_DIR / "downloaded_index.json"
+
+
+def get_default_download_dir() -> Path:
+    """Resolve the user's system Music folder (Windows Known Folder API), falling back to ./downloads."""
+    if sys.platform == "win32":
+        try:
+            guid = (ctypes.c_byte * 16).from_buffer_copy(
+                uuid.UUID("{4BD8D571-6D19-48D3-BE97-422220080E43}").bytes_le
+            )
+            ptr = ctypes.c_void_p()
+            rc = ctypes.windll.shell32.SHGetKnownFolderPath(ctypes.byref(guid), 0, None, ctypes.byref(ptr))
+            if rc == 0 and ptr.value:
+                try:
+                    music_path = Path(ctypes.wstring_at(ptr.value))
+                    if not music_path.is_dir():
+                        music_path.mkdir(parents=True, exist_ok=True)
+                    return music_path
+                finally:
+                    ctypes.windll.ole32.CoTaskMemFree(ptr)
+        except Exception:
+            pass
+
+    home_music = Path.home() / "Music"
+    try:
+        if not home_music.is_dir():
+            home_music.mkdir(parents=True, exist_ok=True)
+        return home_music
+    except Exception:
+        fallback = BASE_DIR / "downloads"
+        fallback.mkdir(parents=True, exist_ok=True)
+        return fallback
+
+
+DEFAULT_DOWNLOAD_DIR = get_default_download_dir()
 
 AUDIO_QUALITY_OPTIONS = [
     {"value": "320", "label": "320 kbps", "desc": "極致音質"},
@@ -815,7 +849,8 @@ class SettingsStore:
         self.data = self._load()
 
     def _defaults(self) -> dict[str, Any]:
-        DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+        if not DEFAULT_DOWNLOAD_DIR.is_dir():
+            DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
         return {
             "download_dir": str(DEFAULT_DOWNLOAD_DIR),
             "last_format": "mp3",
@@ -840,9 +875,11 @@ class SettingsStore:
         # Ensure download dir exists or fall back safely
         dl_dir = Path(defaults["download_dir"])
         try:
-            dl_dir.mkdir(parents=True, exist_ok=True)
+            if not dl_dir.is_dir():
+                dl_dir.mkdir(parents=True, exist_ok=True)
         except Exception:
-            DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+            if not DEFAULT_DOWNLOAD_DIR.is_dir():
+                DEFAULT_DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
             defaults["download_dir"] = str(DEFAULT_DOWNLOAD_DIR)
         return defaults
 
